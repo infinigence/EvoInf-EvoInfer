@@ -1,0 +1,1 @@
+# Frozen custom-op tasks are registered under ops/ during the capture stage.

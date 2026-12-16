@@ -1,0 +1,54 @@
+# Production GPU serving & offline kernel-evaluation runtime image.
+#
+# By default this builds on an official NVIDIA CUDA + PyTorch + NCCL base image so
+# `docker build` produces a working GPU image out of the box (single- and multi-GPU
+# CUDA/NCCL evaluation, kernel compilation, and serving).
+#
+# Two ways to bring your serving engine:
+#   Option A (recommended): pass your existing GPU serving image as BASE_SERVING_IMAGE:
+#     docker build -f docker/Dockerfile.eval.example \
+#       --build-arg BASE_SERVING_IMAGE=<your-gpu-serving-image:tag> \
+#       -t e2e-opt-eval:local .
+#
+#   Option B: start from the default CUDA+PyTorch base and install extra packages:
+#     docker build -f docker/Dockerfile.eval.example \
+#       --build-arg EXTRA_PIP_PACKAGES="<your-serving-package>" \
+#       -t e2e-opt-eval:local .
+#
+# Smoke-test GPU visibility after building:
+#   docker run --rm --gpus all e2e-opt-eval:local \
+#     python3 -c "import torch; print('cuda:', torch.cuda.is_available(), 'devices:', torch.cuda.device_count())"
+#
+# Storage tip: If your host already has a Python runtime matching your base serving
+# image, you can also share it read-only via container mounts instead of duplicating
+# multi-GB images.
+
+ARG BASE_SERVING_IMAGE=nvcr.io/nvidia/pytorch:24.10-py3
+FROM ${BASE_SERVING_IMAGE}
+
+ARG EXTRA_PIP_PACKAGES=""
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+# Ensure git, curl, and native C++/CUDA build tools are present for snapshots & kernel builds.
+RUN if command -v apt-get >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends \
+        git curl ca-certificates build-essential ninja-build \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
+
+# Optional serving framework / extra Python packages when building from the default GPU base.
+RUN if [ -n "${EXTRA_PIP_PACKAGES}" ]; then \
+      pip install --no-cache-dir ${EXTRA_PIP_PACKAGES}; \
+    fi
+
+# Standard mount points populated at runtime by the controller / optimizer:
+#   /weights      -> read-only model checkpoint directory
+#   /workspace    -> isolated serving-plugin or cell snapshot
+#   /workloads    -> read-only frozen capture recordings
+RUN mkdir -p /weights /workspace /workloads
+
+WORKDIR /workspace

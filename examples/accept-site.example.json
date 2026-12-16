@@ -1,0 +1,53 @@
+{
+ "name": "my-site",
+ "server": {
+  "start_argv": ["<container-runtime>", "run", "--rm", "--name", "{name}", "--network", "host",
+                 "-v", "/path/to/weights:/path/to/weights",
+                 "-v", "{repo}:/path/inside/image/to/serving-tree",
+                 "{arm_args}",
+                 "<serving-image>", "<serve-command>",
+                 "--model-path", "/path/to/weights", "--served-model-name", "my-model",
+                 "--port", "{port}"],
+  "arm_args": {
+   "A": ["-e", "MYMODEL_FUSED=0"],
+   "B": ["-e", "MYMODEL_FUSED=1", "-e", "MYMODEL_NEW_OP=1"]
+  },
+  "stop_argv": ["<container-runtime>", "rm", "-f", "{name}"],
+  "port": 30000,
+  "health_path": "/health",
+  "ready_timeout_s": 900
+ },
+ "api": {"base_url": "http://127.0.0.1:{port}", "served_model": "my-model"},
+ "perf": {
+  "max_tokens": 256,
+  "extra_body": {"temperature": 0, "ignore_eos": true},
+  "warmup_waves": 2,
+  "waves": 3,
+  "pool": "/path/to/perf/pool.jsonl",
+  "pool_lock": "/path/to/perf/pool.lock.json"
+ },
+ "matrix": [
+  {"id": "bs1-short", "batch": 1, "bucket": "short"},
+  {"id": "bs1-mixed", "batch": 1, "bucket": "mixed"},
+  {"id": "bs8-short", "batch": 8, "bucket": "short"},
+  {"id": "bs8-mixed", "batch": 8, "bucket": "mixed"},
+  {"id": "bs32-short", "batch": 32, "bucket": "short"},
+  {"id": "bs32-mixed", "batch": 32, "bucket": "mixed"}
+ ],
+ "memory": {"argv": ["/path/to/print-used-mib-per-device"]},
+ "quality": {
+  "cases": "/path/to/build/cases.jsonl",
+  "lock": "/path/to/build/cases.lock.json",
+  "judge": "judge.json"
+ },
+ "gates": {
+  "min_speedup": 1.01,
+  "max_quality_drop": 0.10,
+  "max_peak_memory_gb": 180
+ },
+ "suites": {
+  "fast": {"matrix": ["bs1-short", "bs8-mixed", "bs32-mixed"], "quality_per_bucket": 16},
+  "full": {"matrix": "all", "quality_per_bucket": "all"}
+ },
+ "deployment": {"weights": "/path/to/weights", "image": "<serving-image>", "parallel": "<layout>"}
+}

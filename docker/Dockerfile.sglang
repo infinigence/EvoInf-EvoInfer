@@ -1,0 +1,137 @@
+# Self-contained NVIDIA CUDA 13 + PyTorch 2.14 + SGLang 0.5.23 GPU serving & evaluation image.
+#
+# Reproduces the full single-GPU and multi-GPU (NCCL / DP+TP / EP) serving, capture,
+# offline kernel evaluation (`--network none`), and kernel-compiler toolchain in one image
+# without requiring any host-mounted Python virtualenv:
+#   - Base:     nvidia/cuda:13.2.0-devel-ubuntu24.04 (Python 3.12, nvcc, g++, ninja, cmake, RDMA/MPI)
+#   - Serving:  sglang==0.5.23, sglang-kernel==0.4.10, sgl-flash-mla==1.0.0,
+#               sgl-deep-gemm==0.2.3.post2, sgl-deep-ep==0.1.2.post1, transformers==5.19.0
+#   - Core:     torch==2.14.1 (CUDA 13.0, NCCL 2.30, cuDNN 9.24, NVSHMEM 3.4), triton==3.8.0
+#   - Kernels:  flashinfer-python==0.7.2 (+ offline cubin & JIT cache),
+#               nvidia-cutlass-dsl==4.8.0, tilelang==0.1.12
+#   - Extras:   fastsafetensors (--load-format fastsafetensors), pytest (CPU tests)
+#   - Harness:  EvoInf-EvoInfer (`e2etool` & `e2e_harness`) + PyYAML
+#
+# Build from the repository root:
+#   docker build -f docker/Dockerfile.sglang -t e2e-opt-sglang:0.5.23 .
+#
+# Optional build arguments:
+#   --build-arg BASE_IMAGE=nvidia/cuda:13.2.0-devel-ubuntu24.04
+#   --build-arg SGLANG_VERSION=0.5.23
+#   --build-arg FLASHINFER_VERSION=0.7.2
+#   --build-arg FLASHINFER_CUDA_TAG=cu130
+#   --build-arg FLASHINFER_SM=sm103a          # e.g. sm80, sm89, sm90a, sm100a, sm103a, or "" to skip
+#   --build-arg PYPI_INDEX=https://pypi.org/simple/
+#
+# Quick GPU smoke test (requires NVIDIA Container Toolkit):
+#   docker run --rm --gpus all --ipc host --shm-size 32g e2e-opt-sglang:0.5.23 \
+#     python3 -c "import torch, sglang, flashinfer, cutlass, triton, e2e_harness; \
+#                 print('torch:', torch.__version__, 'cuda:', torch.cuda.is_available(), \
+#                       'gpus:', torch.cuda.device_count(), 'sglang:', sglang.__version__)"
+
+ARG BASE_IMAGE=nvidia/cuda:13.2.0-devel-ubuntu24.04
+FROM ${BASE_IMAGE}
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG SGLANG_VERSION=0.5.23
+ARG PYPI_INDEX=https://pypi.org/simple/
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    CUDA_HOME=/usr/local/cuda \
+    VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    FLASHINFER_CUBIN_DIR=""
+
+# 1. System packages: Python 3.12, native C++/CUDA build tools, NUMA/RDMA/MPI runtime headers.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3.12 \
+      python3.12-dev \
+      python3.12-venv \
+      git \
+      git-lfs \
+      curl \
+      ca-certificates \
+      build-essential \
+      cmake \
+      ninja-build \
+      pkg-config \
+      libnuma1 \
+      libnuma-dev \
+      libibverbs1 \
+      libibverbs-dev \
+      rdma-core \
+      libaio-dev \
+      openmpi-bin \
+      libopenmpi-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.12 1
+
+# 2. Create isolated Python 3.12 virtualenv and install uv (fetched via curl for HTTP/2 speed).
+RUN python3.12 -m venv "${VIRTUAL_ENV}" \
+    && UV_WHL_URL="$(curl -fsSL "${PYPI_INDEX}uv/" | python3 -c "import re, sys, urllib.parse; base=sys.argv[1]; html=sys.stdin.read(); urls=[urllib.parse.urljoin(base, m.split('#')[0]) for m in re.findall(r'href=\"([^\"]+uv-[0-9.]+-py3-none-manylinux[^\"]*_x86_64\.whl[^\"]*)\"', html)]; print(urls[-1])" "${PYPI_INDEX}uv/")" \
+    && curl -fsSL "${UV_WHL_URL}" -o "/tmp/$(basename "${UV_WHL_URL}")" \
+    && "${VIRTUAL_ENV}/bin/pip" install --no-cache-dir --no-deps "/tmp/$(basename "${UV_WHL_URL}")" \
+    && rm -f "/tmp/$(basename "${UV_WHL_URL}")" \
+    && uv --version
+
+# 3. Install SGLang 0.5.23 + full PyTorch 2.14 / CUDA 13 / FlashInfer / CUTLASS DSL / Triton / TileLang stack.
+RUN UV_INDEX_URL="${PYPI_INDEX}" \
+    UV_HTTP_TIMEOUT=300 \
+    UV_PYTHON_DOWNLOADS=never \
+    uv pip install --python "${VIRTUAL_ENV}/bin/python" --no-cache \
+      --prerelease=if-necessary-or-explicit \
+      "sglang==${SGLANG_VERSION}" \
+      "flash-attn-4>=4.0.0b18" \
+      "PyYAML>=6" \
+      "fastsafetensors" \
+      "pytest"
+
+# 4. Pre-bake FlashInfer offline cubins & JIT cache so `--network none` eval containers run cleanly.
+ARG FLASHINFER_VERSION=0.7.2
+ARG FLASHINFER_CUDA_TAG=cu130
+ARG FLASHINFER_SM=sm103a
+ARG INSTALL_FLASHINFER_CACHE=1
+ARG FLASHINFER_CUBIN_INDEX=https://flashinfer.ai/whl/
+ARG FLASHINFER_JIT_INDEX=https://flashinfer.ai/whl/cu130/
+RUN if [ "${INSTALL_FLASHINFER_CACHE}" = "1" ]; then \
+      JIT_PKGS=("flashinfer-jit-cache==${FLASHINFER_VERSION}+${FLASHINFER_CUDA_TAG}"); \
+      if [ -n "${FLASHINFER_SM}" ]; then \
+        JIT_PKGS+=("flashinfer-jit-cache-${FLASHINFER_SM}==${FLASHINFER_VERSION}+${FLASHINFER_CUDA_TAG}"); \
+      fi; \
+      UV_INDEX_URL="${FLASHINFER_CUBIN_INDEX}" \
+      UV_HTTP_TIMEOUT=600 \
+      UV_PYTHON_DOWNLOADS=never \
+      uv pip install --python "${VIRTUAL_ENV}/bin/python" --no-cache --no-deps \
+        --index-strategy unsafe-best-match \
+        --extra-index-url "${FLASHINFER_JIT_INDEX}" \
+        "flashinfer-cubin==${FLASHINFER_VERSION}" \
+        "${JIT_PKGS[@]}"; \
+    fi
+
+# 5. Bundle and install EvoInf-EvoInfer harness (`e2etool` & `e2e_harness`, zero extra runtime deps).
+COPY harness/ /opt/EvoInf-EvoInfer/harness/
+COPY skills/ /opt/EvoInf-EvoInfer/skills/
+COPY examples/ /opt/EvoInf-EvoInfer/examples/
+COPY datasets/ /opt/EvoInf-EvoInfer/datasets/
+RUN "${VIRTUAL_ENV}/bin/pip" install --no-cache-dir --no-build-isolation --no-deps -e /opt/EvoInf-EvoInfer/harness
+
+# 6. Build-time stack verification (CPU-safe import & version check; GPU verified at runtime).
+RUN python3 -c "import torch, sglang, flashinfer, cutlass, triton, tilelang, transformers, yaml, fastsafetensors, pytest, e2e_harness; \
+    print('torch', torch.__version__, '| sglang', sglang.__version__, \
+          '| flashinfer', flashinfer.__version__, '| triton', triton.__version__, \
+          '| tilelang', tilelang.__version__, '| transformers', transformers.__version__)"
+
+# Standard runtime mount points populated by the controller / optimizer:
+#   /weights      -> read-only model checkpoint directory
+#   /workspace    -> isolated serving-plugin or cell snapshot
+#   /workloads    -> read-only frozen capture recordings
+RUN mkdir -p /weights /workspace /workloads
+
+WORKDIR /workspace

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "evoinf-evoinfer-achievement"
+version = "0.0.1"
+description = "EvoInf-EvoInfer Achievement: agent-tuned forward passes for large language models packaged as plugins for vLLM and SGLang."
+license = { text = "Apache-2.0" }
+requires-python = ">=3.12"
+dependencies = []          # everything comes from the serving engine's own environment
+
+# SGLang's load_plugins() runs every installed entry point in the engine and every scheduler process; each one only
+# acts for its own model package (SGLANG_EXTERNAL_MODEL_PACKAGE), and the launch scripts name the one they want
+# (SGLANG_PLUGINS) or none. Install with `python3 -m pip install --no-deps --no-build-isolation -e .` to register these entry points.
+[project.entry-points."sglang.srt.plugins"]
+nv_glm53_tp8 = "nv_glm53_tp8.plugin:register"                    # scripts/nv_glm53_tp8/launch.sh
+nv_glm53_dp4tp4 = "nv_glm53_dp4tp4.plugin:register"              # scripts/nv_glm53_dp4tp4/launch.sh
+nv_kimik3_tp8dcp8ep8 = "nv_kimik3_tp8dcp8ep8.plugin:register"    # scripts/nv_kimik3_tp8dcp8ep8/launch.sh
+
+[tool.setuptools.package-dir]
+"" = "models/sglang"
+
+[tool.setuptools.packages.find]
+where = ["models/sglang"]
+include = ["nv_glm53_tp8*", "nv_glm53_dp4tp4*", "nv_kimik3_tp8dcp8ep8*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["models/sglang"]
+testpaths = ["tests"]      # tests/<plugin>/: same-named modules across plugins, hence importlib mode
+addopts = "-q -p no:cacheprovider --import-mode=importlib"

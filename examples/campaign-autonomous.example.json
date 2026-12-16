@@ -1,0 +1,20 @@
+{
+  "workflow": "autonomous",
+  "model": {"repo": "/path/to/serving-framework-fork", "weights": "/path/to/weights"},
+  "agent": {"argv": ["/path/to/site-agent-wrapper", "{prompt}"]},
+  "batch_sizes": [1, 8, 32],
+  "batch_scope": "global_requests",
+  "parallel": [
+    {
+      "name": "tp8",
+      "world_size": 8,
+      "tp": 8,
+      "rank_mapping": "describe which ranks each parallel group shares",
+      "speculation": "auto"
+    }
+  ],
+  "gpu_pool": {"ids": [0, 1, 2, 3, 4, 5, 6, 7]},
+  "lengths": [{"name": "short", "distribution": "uniform", "input_tokens": [1024, 1024], "output_tokens": 256}],
+  "budget": {"wall_seconds": 86400, "stage_seconds": 10800, "wrap_up_seconds": 900, "max_rounds": 4, "auto_full": true},
+  "gates": {"correctness_mode": "semantic", "contract_mode": "flexible", "adaptive_cv_factor": 1.5}
+}

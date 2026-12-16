@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "e2e-harness"
+version = "0.0.1"
+description = "Resumable autonomous operator-to-request optimization"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+e2etool = "e2e_harness.cli:entrypoint"
+
+[tool.setuptools.packages.find]
+include = ["e2e_harness*"]

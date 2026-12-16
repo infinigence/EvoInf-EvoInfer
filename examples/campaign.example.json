@@ -1,0 +1,57 @@
+{
+  "workflow": "staged",
+  "model": {"repo": "/path/to/serving-framework-fork", "weights": "/path/to/weights"},
+  "optimizer": {"repo": "/path/to/Hiker", "kind": "hiker", "platforms": ["nvidia"], "managed_devices": true, "registration_paths": ["ops/"]},
+  "agent": {"argv": ["/path/to/site-agent-wrapper", "{prompt}"]},
+  "batch_sizes": [1, 8, 32],
+  "batch_scope": "global_requests",
+  "parallel": [
+    {
+      "name": "tp8",
+      "world_size": 8,
+      "tp": 8,
+      "rank_mapping": "describe which ranks each parallel group shares",
+      "speculation": "auto",
+      "routes": [
+        {"id": "draft", "after": ["layer"], "instructions": "what this deployment's draft path is and how it must be tuned"}
+      ]
+    }
+  ],
+  "gpu_pool": {"ids": [0, 1, 2, 3, 4, 5, 6, 7], "groups": [[0, 1, 2, 3, 4, 5, 6, 7], [0], [1], [2], [3], [4], [5], [6], [7]], "lock_dirs": ["/path/to/site/gpu-lock-domain"]},
+  "lengths": [
+    {"name": "uniform_short", "distribution": "uniform_short", "input_tokens": [1024, 2048], "output_tokens": 256},
+    {"name": "uniform_mid_short", "distribution": "uniform_mid_short", "input_tokens": [4096, 8192], "output_tokens": 256},
+    {"name": "one_long_rest_short", "distribution": "1_long_rest_short", "input_tokens": [1024, 65536], "output_tokens": 256},
+    {"name": "two_long_rest_short", "distribution": "2_long_rest_short", "input_tokens": [1024, 65536], "output_tokens": 256},
+    {"name": "mixed_bimodal", "distribution": "bimodal", "input_tokens": [2048, 32768], "output_tokens": 256}
+  ],
+  "budget": {
+    "wall_seconds": 172800,
+    "stage_seconds": 7200,
+    "queue_seconds": 1200,
+    "attempts": 5,
+    "rounds": 1,
+    "workers": 8,
+    "serving_opt_enabled": false,
+    "reprofile_between_rounds": false,
+    "parallel_tracks": false
+  },
+  "decomposition": {
+    "strategy": "blocks",
+    "max_blocks": 8,
+    "hints": [
+      "Tune rank-local attention and MoE/FFN blocks first, then compose into the whole decoder layer with collectives (layer).",
+      "Keep intra-batch KV length distributions scaled to the deployment max context length (>= 5 distributions: uniform_short, uniform_mid_short, 1_long_rest_short, 2_long_rest_short, mixed_bimodal)."
+    ]
+  },
+  "selection": {"min_e2e_share": 0.05, "max_blocks": 4},
+  "gates": {
+    "min_speedup": 1.01,
+    "require_layer_seed_inheritance": true
+  },
+  "cell": {
+    "agents_template": "agents/AGENTS.md.in",
+    "preflight": {"forbidden_patterns": ["names of other experiments that must never appear in this cell"]}
+  },
+  "skills": {"cell": [], "task_build": {"task": [], "precision": [], "workload": [], "dump": []}}
+}

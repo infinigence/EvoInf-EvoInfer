@@ -1,0 +1,23 @@
+{
+  "buckets": {
+    "short": {
+      "min": 400,
+      "max": 1600
+    },
+    "mixed": {
+      "min": 7000,
+      "max": 9400
+    }
+  },
+  "counts": {
+    "short": {
+      "qa_choice": 48
+    }
+  },
+  "probe": {
+    "max_tokens": 1024,
+    "temperature": 0,
+    "concurrency": 32
+  },
+  "gpqa_select_margin": 25
+}

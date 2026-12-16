@@ -1,0 +1,124 @@
+# Docker Compose definitions for EvoInf-EvoInfer:
+#   1. quickstart  (CPU-only): 5-second zero-GPU mock-EvoKernel end-to-end flow demo.
+#   2. controller  (CPU-only): self-contained CLI container for scaffolding/checking configs
+#                              inside `/work/experiment` (in-container paths stay consistent).
+#   3. gpu-eval    (NVIDIA GPU): real GPU runtime container with NVIDIA Container Toolkit,
+#                              shared memory, and read-only checkpoint/workload mounts.
+#
+# Note for real GPU production campaigns:
+#   Run the `e2etool` controller directly on the GPU host (where `nvidia-smi` and the Docker
+#   daemon are directly accessible) and use `gpu-eval` (or your site serving image) for the
+#   serving and offline evaluation containers.
+#
+# Usage examples:
+#   # 1. Zero-GPU mock-EvoKernel quickstart:
+#   docker compose -f docker/docker-compose.example.yml run --rm quickstart
+#
+#   # 2. Scaffold & validate an external experiment inside the controller container:
+#   docker compose -f docker/docker-compose.example.yml run --rm controller \
+#     bash -lc "e2etool scaffold /work/experiment --force && e2etool check /work/experiment/campaign.json"
+#
+#   # 3. Verify GPU/CUDA/NCCL inside the GPU eval container (requires NVIDIA Container Toolkit):
+#   docker compose -f docker/docker-compose.example.yml run --rm gpu-eval
+
+services:
+  quickstart:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.quickstart
+    image: evoinf-evoinfer:quickstart
+    volumes:
+      - ${QUICKSTART_OUT_DIR:-/tmp/e2e-opt-quickstart-docker}:/work
+    command:
+      - bash
+      - /opt/EvoInf-EvoInfer/examples/quickstart-mock-hiker/run_example.sh
+      - /work/quickstart
+
+  controller:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.quickstart
+    image: evoinf-evoinfer:quickstart
+    working_dir: /work
+    volumes:
+      - ${EXTERNAL_EXPERIMENT_DIR:-/tmp/e2e-opt-experiment}:/work/experiment
+      - ${MODEL_WEIGHTS_DIR:-/tmp/empty-weights}:/weights:ro
+    command:
+      - e2etool
+      - --help
+
+  gpu-eval:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.eval.example
+      args:
+        BASE_SERVING_IMAGE: ${BASE_SERVING_IMAGE:-nvcr.io/nvidia/pytorch:24.10-py3}
+        EXTRA_PIP_PACKAGES: ${EXTRA_PIP_PACKAGES:-}
+    image: e2e-opt-eval:local
+    ipc: host
+    shm_size: 32gb
+    volumes:
+      - ${MODEL_WEIGHTS_DIR:-/tmp/empty-weights}:/weights:ro
+      - ${WORKLOADS_DIR:-/tmp/empty-workloads}:/workloads:ro
+      - ${EXTERNAL_EXPERIMENT_DIR:-/tmp/e2e-opt-experiment}:/workspace
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    command:
+      - python3
+      - -c
+      - "import torch; print('cuda_available:', torch.cuda.is_available(), 'device_count:', torch.cuda.device_count())"
+
+  sglang-eval:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.sglang
+      args:
+        FLASHINFER_SM: ${FLASHINFER_SM:-sm103a}
+    image: e2e-opt-sglang:0.5.23
+    ipc: host
+    shm_size: 32gb
+    volumes:
+      - ${MODEL_WEIGHTS_DIR:-/tmp/empty-weights}:/weights:ro
+      - ${WORKLOADS_DIR:-/tmp/empty-workloads}:/workloads:ro
+      - ${EXTERNAL_EXPERIMENT_DIR:-/tmp/e2e-opt-experiment}:/workspace
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    command:
+      - python3
+      - -c
+      - "import torch, sglang, flashinfer, cutlass, triton, tilelang, e2e_harness; print('cuda:', torch.cuda.is_available(), 'gpus:', torch.cuda.device_count(), 'sglang:', sglang.__version__)"
+
+  sglang-agent:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.agent
+      args:
+        BASE_IMAGE: e2e-opt-sglang:0.5.23
+        RUNTIME_UID: ${RUNTIME_UID:-0}
+        RUNTIME_GID: ${RUNTIME_GID:-0}
+    image: e2e-opt-sglang-agent:0.5.23
+    ipc: host
+    shm_size: 32gb
+    volumes:
+      - ${EXTERNAL_EXPERIMENT_DIR:-/tmp/e2e-opt-experiment}:/workspace
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    command:
+      - bash
+      - -lc
+      - "node --version && claude --version && codex --version && python3 -c 'import torch, sglang; print(torch.cuda.is_available(), sglang.__version__)'"

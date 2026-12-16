@@ -1,0 +1,59 @@
+# Kernel-tuning agent container image layered directly on top of `e2e-opt-sglang:0.5.23`.
+#
+# Shares 100% of the CUDA 13 / PyTorch / SGLang / FlashInfer / CUTLASS DSL / Triton / TileLang
+# runtime stack with the evaluation image (zero version drift between agent and eval), and adds
+# only the lightweight agent CLI toolchain + optimizer shim:
+#   - Node.js runtime
+#   - Coding agent CLIs (configurable via AGENT_NPM_PACKAGES)
+#   - `/usr/local/bin/hiker` entrypoint shim (mounts optimizer source read-only at runtime)
+#   - Host UID/GID alignment via RUNTIME_UID / RUNTIME_GID
+#
+# Build from the repository root (after building `e2e-opt-sglang:0.5.23`):
+#   docker build -f docker/Dockerfile.agent \
+#     --build-arg BASE_IMAGE=e2e-opt-sglang:0.5.23 \
+#     --build-arg RUNTIME_UID="$(id -u)" \
+#     --build-arg RUNTIME_GID="$(id -g)" \
+#     -t e2e-opt-sglang-agent:0.5.23 .
+
+ARG BASE_IMAGE=e2e-opt-sglang:0.5.23
+FROM ${BASE_IMAGE}
+
+USER root
+
+ARG NODE_VERSION=20.20.2
+ARG NODE_MIRROR=https://nodejs.org/dist
+ARG NPM_REGISTRY=https://registry.npmjs.org
+ARG AGENT_NPM_PACKAGES="@anthropic-ai/claude-code @openai/codex"
+ARG RUNTIME_UID=0
+ARG RUNTIME_GID=0
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# 1. Install Node.js runtime for CLI coding agents.
+RUN curl -fsSL "${NODE_MIRROR}/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
+      -o /tmp/node.tar.xz \
+    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
+    && rm -f /tmp/node.tar.xz \
+    && node --version && npm --version
+
+# 2. Install global coding agent CLIs (override AGENT_NPM_PACKAGES to customize).
+RUN if [ -n "${AGENT_NPM_PACKAGES}" ]; then \
+      npm config set registry "${NPM_REGISTRY}" \
+      && npm install -g ${AGENT_NPM_PACKAGES} \
+      && npm cache clean --force; \
+    fi
+
+# 3. Install optimizer CLI shim and initialize agent home directories.
+RUN printf '#!/bin/bash\nexec python3 -m hiker.cli.main "$@"\n' > /usr/local/bin/hiker \
+    && chmod +x /usr/local/bin/hiker \
+    && printf '{"hasCompletedOnboarding": true}\n' > /root/.claude.json \
+    && mkdir -p /root/.claude/skills /root/.codex /root/.cache
+
+# 4. Align runtime user with host UID/GID so artifacts written into mounted runs/ are host-writable.
+RUN if [ "${RUNTIME_UID}" != "0" ]; then \
+      chown -R "${RUNTIME_UID}:${RUNTIME_GID}" /root && chmod 755 /root; \
+    fi
+
+ENV HOME=/root
+USER ${RUNTIME_UID}:${RUNTIME_GID}
+WORKDIR /workspace

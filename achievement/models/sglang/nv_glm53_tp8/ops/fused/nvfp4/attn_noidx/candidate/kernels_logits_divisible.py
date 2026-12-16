@@ -1,0 +1,119 @@
+import cutlass
+import cutlass.cute as cute
+from cutlass import Float8E4M3FN, Float32, Int32
+from cutlass.cute import experimental as cx
+from cutlass.cute.nvgpu import tcgen05 as tc
+import cutlass.utils as utils
+import cutlass.utils.blackwell_helpers as bh
+
+from . import kernels as K
+
+
+from .kernels_umma_address import stage_keys, stage_queries
+
+
+class AttnLogitsUMMADiv:
+    """One CTA owns 64 selection slots and all eight heads of one decode row.
+
+    The existing kc wait-then-trigger fence makes KV bytes visible before
+    this kernel's incoming PDL wait. The packed query remains behind that
+    wait. All 576 K bytes stage in shared memory, without FP8 conversion;
+    one FP32 TMEM accumulator replaces the six warp partial reductions.
+    """
+
+    def __init__(self, M, H, row, topk, scale, valid_max, cap):
+        assert H == 8 and row == 576 and valid_max % 64 == 0
+        assert cap > 0 and cap % 64 == 0
+        self.M, self.H, self.row = M, H, row
+        self.topk, self.scale, self.cap = topk, scale, cap
+        self.tiles = valid_max // 64
+
+    @cute.experimental.jit
+    def __call__(self, q8p: cute.Tensor, kv32: cute.Tensor,
+                 sel: cute.Tensor, logits: cute.Tensor, stream):
+        mc = cute.make_tensor(logits.iterator,
+                              cute.make_layout((self.topk, self.H, self.M),
+                                               stride=(1, self.topk, self.H * self.topk)))
+        self.kernel(q8p, kv32, sel, mc).launch(
+            grid=(self.tiles, self.M, 1), block=(128, 1, 1),
+            smem=43008, stream=stream, use_pdl=K.PDL and K.PDL_LOGITS)
+
+    @cute.experimental.kernel
+    def kernel(self, q8p: cute.Tensor, kv32: cute.Tensor,
+               sel: cute.Tensor, mc: cute.Tensor):
+        if cutlass.const_expr(K.PDL):
+            cute.arch.griddepcontrol_launch_dependents()
+        tid, _, _ = cute.arch.thread_idx()
+        warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        tile, m, _ = cute.arch.block_idx()
+        mma = bh.make_trivial_tiled_mma(
+            Float8E4M3FN, Float8E4M3FN,
+            cute.nvgpu.OperandMajorMode.K, cute.nvgpu.OperandMajorMode.K,
+            Float32, tc.CtaGroup.ONE, (64, 8))
+        sl_a = bh.make_smem_layout_a(mma, (64, 8, 64), Float8E4M3FN, 9)
+        sl_b = bh.make_smem_layout_b(mma, (64, 8, 64), Float8E4M3FN, 9)
+        sa = cx.allocate(Float8E4M3FN, cute.AddressSpace.smem, sl_a, alignment=1024)
+        sb = cx.allocate(Float8E4M3FN, cute.AddressSpace.smem, sl_b, alignment=1024)
+        done = cx.allocate(cutlass.Int64, cute.AddressSpace.smem,
+                           cute.make_layout(1), alignment=8).iterator
+        base = cx.allocate(Int32, cute.AddressSpace.smem,
+                           cute.make_layout(1), alignment=4).iterator
+        if warp == 0:
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_init(done, 1)
+            cute.arch.alloc_tmem(32, base, is_two_cta=False)
+            cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
+        cute.arch.mbarrier_init_fence()
+        cute.arch.barrier()
+
+        # Four lanes cover the 64-byte slice of a key row. Each thread owns
+        # two selection slots; preserve their order and bound every address.
+        r0 = tid // 4
+        k16 = (tid % 4) * 16
+        token0 = sel[m * self.topk + tile * 64 + r0]
+        token1 = sel[m * self.topk + tile * 64 + r0 + 32]
+        token0 = token0 if (token0 > 0) & (token0 < self.cap) else 0
+        token1 = token1 if (token1 > 0) & (token1 < self.cap) else 0
+        kv8 = cute.make_tensor(cute.recast_ptr(kv32.iterator, dtype=Float8E4M3FN),
+                                cute.make_layout(self.cap * self.row))
+        stage_keys(kv8, sa, tid, token0, token1)
+
+        if cutlass.const_expr(K.PDL):
+            cute.arch.griddepcontrol_wait()
+        stage_queries(q8p, sb, tid, m)
+        cute.arch.cp_async_wait_group(0)
+        cute.arch.fence_proxy('async.shared', space='cta')
+        cute.arch.barrier()
+
+        acc_layout = cx.make_tmem_layout_acc(mma, (64, 8), acc_stage=1)
+        ptr = cute.arch.retrieve_tmem_ptr(Float32, 16, base)
+        acc = cute.make_tensor(ptr, acc_layout)
+        if warp == 0:
+            atom = cute.make_mma_atom(mma.op)
+            for st in cutlass.range_constexpr(9):
+                for kb in cutlass.range_constexpr(2):
+                    atom.set(tc.Field.ACCUMULATE, st != 0 or kb != 0)
+                    a = cute.append_ones(sa[None, None, kb, st], up_to_rank=3)
+                    b = cute.append_ones(sb[None, None, kb, st], up_to_rank=3)
+                    cx.dot(atom, a, b, acc[None, None, None, 0])
+            with cute.arch.elect_one():
+                tc.commit(done, None, tc.CtaGroup.ONE)
+        cute.arch.mbarrier_wait(done, 0)
+
+        gd = cute.local_tile(mc, (64, 8), (tile, 0, m))
+        view = acc[((None, None), 0, 0, 0)]
+        load = bh.get_tmem_load_op((64, 8, 64), utils.LayoutEnum.from_tensor(mc),
+                                   Float32, Float32, (64, 8), False)
+        tiled_copy = tc.make_tmem_copy(load, view)
+        gd_epi = cute.flat_divide(gd, (64, 8))
+        rl = cx.make_t2r_rmem_layout(tiled_copy, gd_epi, tid)
+        result = cx.allocate(Float32, cute.AddressSpace.rmem, rl, alignment=32)
+        thr = tiled_copy.get_slice(tid)
+        cx.partition_and_copy(thr, view, result)
+        cute.arch.fence_view_async_tmem_load()
+        result.store(result.load() * Float32(self.scale))
+        cx.partition_and_copy(thr, result, gd_epi[None, None, 0, 0])
+        cute.arch.barrier()
+        if warp == 0:
+            cute.arch.dealloc_tmem(ptr, 32, is_two_cta=False)
+

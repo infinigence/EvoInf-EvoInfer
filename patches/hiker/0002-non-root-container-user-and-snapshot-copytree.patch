@@ -1,0 +1,258 @@
+diff --git a/src/hiker/infra/container.py b/src/hiker/infra/container.py
+index 041cc82..52a8be4 100644
+--- a/src/hiker/infra/container.py
++++ b/src/hiker/infra/container.py
+@@ -95,11 +95,38 @@ DEFAULT_IMAGE = _runner.DEFAULT_AGENT_IMAGE
+ # <run>/.agent-home/claude/, which *is* the container's /root/.claude.
+ # Everything else (onboarding marker /root/.claude.json, hiker shim, dependencies) is baked
+ # into the image.
+-_SETUP = (
+-    "mkdir -p /root/.claude/skills /root/.claude/projects "
+-    "/root/.codex /root/.codex/skills; "
+-    "true"
+-)
++DEFAULT_NONROOT_HOME = "/tmp/hiker-agent-home"
++
++
++def container_user(explicit: Optional[str] = None) -> Optional[str]:
++    """Optional ``<uid>:<gid>`` for running containers as a non-root user.
++
++    Configured via ``HIKER_CONTAINER_USER`` (e.g. ``1000:1000``). Unset preserves
++    the image's default user and ``/root`` home layout.
++    """
++    val = explicit if explicit is not None else os.environ.get("HIKER_CONTAINER_USER")
++    val = (val or "").strip()
++    return val or None
++
++
++def _is_nonroot_user(user: Optional[str]) -> bool:
++    return bool(user and user not in ("0", "0:0", "root", "root:root"))
++
++
++def container_home(user: Optional[str] = None) -> str:
++    """Container ``$HOME`` matching ``user`` (``/root`` unless non-root)."""
++    return DEFAULT_NONROOT_HOME if _is_nonroot_user(user) else "/root"
++
++
++def _setup_cmd(home_dir: str = "/root") -> str:
++    return (
++        f"mkdir -p {home_dir}/.claude/skills {home_dir}/.claude/projects "
++        f"{home_dir}/.codex {home_dir}/.codex/skills; "
++        "true"
++    )
++
++
++_SETUP = _setup_cmd("/root")
+ 
+ # In-repo claude settings skeleton: a template modelled on the host ~/.claude/settings.json
+ # but with **ANTHROPIC_* (key / base_url) stripped from env**. Only harmless preferences
+@@ -129,6 +156,14 @@ SHARED_MEMORY_DIR = "shared-memory"
+ SHARED_MEMORY_TARGET = "/root/.claude/shared-memory"
+ 
+ 
++def skill_dirs(home_dir: str = "/root") -> tuple:
++    return (f"{home_dir}/.claude/skills", f"{home_dir}/.codex/skills")
++
++
++def shared_memory_target(home_dir: str = "/root") -> str:
++    return f"{home_dir}/.claude/shared-memory"
++
++
+ #: Paths that are read-only inside the agent container: run-level (relative to the run dir)
+ #: and per-task (relative to the task dir).
+ RUN_READONLY = ("ledger", "state.json")
+@@ -197,6 +232,7 @@ def build_run_argv(
+     proxy: Optional[str] = None,
+     readonly: Optional[List[pathlib.Path]] = None,
+     memory_sharing: bool = False,
++    user: Optional[str] = None,
+ ) -> List[str]:
+     """Build the full `docker run` argv (pure function, easy to unit test).
+ 
+@@ -215,6 +251,7 @@ def build_run_argv(
+     runs_mask = home / "mask-runs"  # empty dir masking $LAB/runs to hide other runs
+     memory_mask = home / "mask-shared-memory"  # empty dir masking repo-root shared memory when off
+     ops_mask = home / "mask-ops"  # empty dir masking $LAB/ops (custom ops' baseline.py)
++    home_dir = container_home(user)
+ 
+     argv: List[str] = [
+         "docker", "run", "-d", "--name", name, "--ipc=host",
+@@ -227,6 +264,10 @@ def build_run_argv(
+         "-e", "HIKER_GPU_SOCKET=/var/run/hiker/gpu.sock",
+         "-e", f"PYTHONPATH={lab}/src",
+     ]
++    if user:
++        argv += ["--user", user]
++        if _is_nonroot_user(user):
++            argv += ["-e", f"HOME={home_dir}", "-e", f"CODEX_HOME={home_dir}/.codex"]
+     if proxy:
+         # When the host can only reach the internet through a proxy, claude / codex in the
+         # agent container must use it too to reach the model endpoint. Only env vars are
+@@ -253,18 +294,18 @@ def build_run_argv(
+         # Both CLIs' homes live inside the run: settings.json / session jsonl / history are
+         # all here and remain available for analysis after the container is destroyed.
+         # **The host's ~/.claude is not mounted** (see module docstring).
+-        "-v", f"{claude_home}:/root/.claude",
+-        "-v", f"{codex_home}:/root/.codex",
++        "-v", f"{claude_home}:{home_dir}/.claude",
++        "-v", f"{codex_home}:{home_dir}/.codex",
+     ]
+     # Ledger / queue / task spec / run state: read-only overlays on the writable run dir
+     # (see module docstring)
+     for p in (protected_paths(run_dir) if readonly is None else readonly):
+         argv += ["--mount", f"type=bind,source={p},target={p},readonly"]
+-    # Skills are mounted **after** the session dirs: /root/.codex/skills/<n> is deeper than
+-    # /root/.codex, and docker sorts by destination depth, deeper on top (the order itself
++    # Skills are mounted **after** the session dirs: <home>/.codex/skills/<n> is deeper than
++    # <home>/.codex, and docker sorts by destination depth, deeper on top (the order itself
+     # doesn't affect the result; it's placed later only so it reads as "lay down home, then
+     # add skills").
+-    for d in SKILL_DIRS:
++    for d in skill_dirs(home_dir):
+         for s in SKILLS:
+             argv += ["-v", f"{lab}/skills/{s}:{d}/{s}:ro"]
+     if memory_sharing:
+@@ -272,7 +313,7 @@ def build_run_argv(
+         # directory (persistent, reviewable). Use --mount: a missing source errors out instead
+         # of -v silently creating an empty dir = silently shipping an empty memory.
+         argv += ["--mount",
+-                 f"type=bind,source={lab / SHARED_MEMORY_DIR},target={SHARED_MEMORY_TARGET}"]
++                 f"type=bind,source={lab / SHARED_MEMORY_DIR},target={shared_memory_target(home_dir)}"]
+     else:
+         for p in shared_memory_exposed(lab):
+             argv += ["--mount", f"type=bind,source={memory_mask},target={p},readonly"]
+@@ -327,7 +368,7 @@ def write_run_claude_settings(run_dir, lab) -> Optional[pathlib.Path]:
+     return dest
+ 
+ 
+-def apply_memory_setting(run_dir, on: bool) -> pathlib.Path:
++def apply_memory_setting(run_dir, on: bool, *, target: str = SHARED_MEMORY_TARGET) -> pathlib.Path:
+     """Write / remove `autoMemoryDirectory` in this run's settings.json per `memory_sharing`
+     (idempotent).
+ 
+@@ -340,8 +381,8 @@ def apply_memory_setting(run_dir, on: bool) -> pathlib.Path:
+     data = json.loads(dest.read_text()) if dest.exists() else {}
+     before = dict(data)
+     if on:
+-        data["autoMemoryDirectory"] = SHARED_MEMORY_TARGET
+-    elif data.get("autoMemoryDirectory") == SHARED_MEMORY_TARGET:
++        data["autoMemoryDirectory"] = target
++    elif data.get("autoMemoryDirectory") in (target, SHARED_MEMORY_TARGET):
+         del data["autoMemoryDirectory"]
+     if data != before:
+         dest.parent.mkdir(parents=True, exist_ok=True)
+@@ -386,6 +427,8 @@ class ContainerManager:
+         # Optional: outbound proxy for the agent container (see build_run_argv).
+         # Unset = unchanged behavior.
+         self.proxy = os.environ.get("HIKER_AGENT_PROXY") or None
++        self.user = container_user()
++        self.container_home = container_home(self.user)
+         self.name = container_name(self.run_dir)
+         self._log = log or (lambda m: None)
+ 
+@@ -416,7 +459,8 @@ class ContainerManager:
+             # Create the mount point as the host user first: if docker creates it, it's
+             # root-owned and can't be removed later
+             (agent_home_dirs(self.run_dir)["claude"] / "shared-memory").mkdir(exist_ok=True)
+-        apply_memory_setting(self.run_dir, self.memory_sharing)
++        mem_target = shared_memory_target(self.container_home)
++        apply_memory_setting(self.run_dir, self.memory_sharing, target=mem_target)
+         pathlib.Path(self.sock_dir).mkdir(parents=True, exist_ok=True)
+         prepare_readonly(self.run_dir)
+         # Remove any leftover container of the same name (when re-running the same run)
+@@ -424,16 +468,18 @@ class ContainerManager:
+         argv = build_run_argv(
+             self.name, self.run_dir, lab=self.lab, bench_repo=self.bench_repo,
+             sock_dir=self.sock_dir, image=self.image, proxy=self.proxy,
+-            memory_sharing=self.memory_sharing,
++            memory_sharing=self.memory_sharing, user=self.user,
+         )
+         p = self._run(argv)
+         if p.returncode != 0:
+             raise RuntimeError(f"docker run failed ({self.name}): {p.stderr.strip()[:500]}")
+-        setup = self._run(["docker", "exec", self.name, "bash", "-c", _SETUP])
++        setup = self._run(
++            ["docker", "exec", self.name, "bash", "-c", _setup_cmd(self.container_home)]
++        )
+         if setup.returncode != 0:
+             self._log(f"container {self.name} runtime patch exited non-zero: "
+                       f"{setup.stderr.strip()[:200]}")
+-        memory = (f"on -> {SHARED_MEMORY_TARGET} (claude only)" if self.memory_sharing
++        memory = (f"on -> {mem_target} (claude only)" if self.memory_sharing
+                   else "off")
+         self._log(f"agent container created {self.name} (image={self.image}, "
+                   f"{len(protected_paths(self.run_dir))} read-only overlays, "
+diff --git a/src/hiker/gpu_runner/runner.py b/src/hiker/gpu_runner/runner.py
+index 11b2f7a..aa0c8c5 100644
+--- a/src/hiker/gpu_runner/runner.py
++++ b/src/hiker/gpu_runner/runner.py
+@@ -264,6 +264,18 @@ def fixed_roots() -> List[tuple]:
+ #: Compile cache inside the exec container; no host directory is mounted, so it is destroyed
+ #: with the container (see `fixed_roots`).
+ CONTAINER_CACHE = "/root/.cache/sol_execbench"
++#: Writable home/cache root inside eval containers when `HIKER_CONTAINER_USER` is non-root.
++DEFAULT_EVAL_NONROOT_HOME = "/tmp/hiker-eval-home"
++
++
++def container_user() -> Optional[str]:
++    """Optional ``<uid>:<gid>`` for non-root eval containers (`HIKER_CONTAINER_USER`)."""
++    val = os.environ.get("HIKER_CONTAINER_USER", "").strip()
++    return val or None
++
++
++def _is_nonroot_user(user: Optional[str]) -> bool:
++    return bool(user and user not in ("0", "0:0", "root", "root:root"))
+ 
+ 
+ def task_scope(cwd: os.PathLike) -> pathlib.Path:
+@@ -380,6 +392,9 @@ def _purpose_args(purpose: str, rw_paths: Sequence[pathlib.Path], *, multi_gpu:
+     """
+     if purpose != PURPOSE_DEV:
+         base = ["--ipc=host", "--network", "none"]
++        user = container_user()
++        if user:
++            base += ["--user", user]
+         if multi_gpu:
+             base += ["--shm-size", "32g"]
+         return base
+@@ -438,7 +453,15 @@ def build_docker_cmd(
+         safe_env["HIKER_NUM_GPUS"] = str(len(gpu_list))
+     else:
+         safe_env.update(backend_obj.container_env(gpu_list[0]))
+-    safe_env.setdefault("SOLEXECBENCH_CACHE_PATH", CONTAINER_CACHE)
++    if purpose != PURPOSE_DEV and _is_nonroot_user(container_user()):
++        safe_env.setdefault("HOME", DEFAULT_EVAL_NONROOT_HOME)
++        safe_env.setdefault("XDG_CACHE_HOME", f"{DEFAULT_EVAL_NONROOT_HOME}/.cache")
++        safe_env.setdefault("TRITON_CACHE_DIR", f"{DEFAULT_EVAL_NONROOT_HOME}/.triton")
++        safe_env.setdefault(
++            "SOLEXECBENCH_CACHE_PATH", f"{DEFAULT_EVAL_NONROOT_HOME}/.cache/sol_execbench"
++        )
++    else:
++        safe_env.setdefault("SOLEXECBENCH_CACHE_PATH", CONTAINER_CACHE)
+     for k, v in safe_env.items():
+         args += ["-e", f"{k}={v}"]
+     if purpose == PURPOSE_DEV:
+diff --git a/src/hiker/submit/broker.py b/src/hiker/submit/broker.py
+index a931e7b..ba8dc26 100644
+--- a/src/hiker/submit/broker.py
++++ b/src/hiker/submit/broker.py
+@@ -12,6 +12,7 @@ from __future__ import annotations
+ 
+ import concurrent.futures
+ import pathlib
++import shutil
+ import subprocess
+ import threading
+ import time
+@@ -273,8 +274,7 @@ def checkout_snapshot(task_dir: pathlib.Path, commit: str, *,
+     if rc != 0:
+         subprocess.run(["rm", "-rf", str(snap)], check=False)
+         return task_dir
+-    subprocess.run(
+-        ["cp", str(task_dir / "task" / "manifest.json"), str(snap / "task" / "manifest.json")],
+-        check=False,
+-    )
++    src_task = task_dir / "task"
++    if src_task.is_dir():
++        shutil.copytree(src_task, snap / "task", dirs_exist_ok=True)
+     return snap

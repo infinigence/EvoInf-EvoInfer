@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+._*
+.DS_Store
+.audit/
+*.env
+*.log
+datasets/**/cases.jsonl
+/achievement/build/
+/achievement/out/
+/achievement/bench/

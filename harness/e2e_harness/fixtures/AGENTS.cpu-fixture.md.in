@@ -1,0 +1,15 @@
+# AGENTS.md (CPU fixture)
+
+Task {{task_id}}. Environment: {{environment}}
+
+Mounts: {{mounts}}
+
+GPU lease: {{gpu_lease}}. Benchmark: `{{bench_command}}`.
+
+Profiling: {{profile_focus}}
+
+Attempts topics: {{attempt_topics}}. Keep a change only above {{keep_threshold}}.
+
+Network: {{network}}
+
+Provenance: {{workload_provenance}}

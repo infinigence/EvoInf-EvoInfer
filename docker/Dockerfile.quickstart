@@ -1,0 +1,33 @@
+# Zero-GPU open-source quickstart image for EvoInf-EvoInfer.
+#
+# Build from the repository root:
+#   docker build -f docker/Dockerfile.quickstart -t evoinf-evoinfer:quickstart .
+#
+# Run the complete mock-EvoKernel flow end to end (writes artifacts to /work/quickstart):
+#   docker run --rm -v "$(pwd)/../e2e-demo-out:/work" evoinf-evoinfer:quickstart
+#
+# Or run an interactive shell / custom external experiment:
+#   docker run --rm -it -v /path/to/my-experiment:/work/experiment evoinf-evoinfer:quickstart bash
+
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/opt/EvoInf-EvoInfer/harness
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git bash ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/EvoInf-EvoInfer
+COPY harness/ /opt/EvoInf-EvoInfer/harness/
+COPY skills/ /opt/EvoInf-EvoInfer/skills/
+COPY examples/ /opt/EvoInf-EvoInfer/examples/
+COPY datasets/ /opt/EvoInf-EvoInfer/datasets/
+COPY README.md README.zh.md HOW_TO_RUN.md HOW_TO_RUN.zh.md LICENSE /opt/EvoInf-EvoInfer/
+
+RUN pip install --no-cache-dir -e /opt/EvoInf-EvoInfer/harness \
+    && mkdir -p /work
+
+WORKDIR /work
+CMD ["bash", "/opt/EvoInf-EvoInfer/examples/quickstart-mock-hiker/run_example.sh", "/work/quickstart"]
