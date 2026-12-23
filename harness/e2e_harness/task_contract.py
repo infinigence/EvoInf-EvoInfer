@@ -1,8 +1,15 @@
 """What a frozen operator/layer task must prove before a 10-14 h cell is spent on it.
 
-TASK.md carries the scoring method, the calibrated noise and keep rule, the baseline table
-and the engine entry; AGENTS.md is the experiment's template with task slots, never a copy
-from another cell.
+Three-document cell architecture:
+  * ``TASK.md``       — frozen operator/layer contract (scoring, keep rule, baseline table,
+                        workloads, correctness gate, engine binding; hardware-agnostic).
+  * ``DEVICE.md``     — static site/hardware & profiling handbook configured in ``cell.device_doc``
+                        (container runtime, GPU lease / ``hiker gpu-run``, NCU/IKET/nsys recipes).
+  * ``ADDITIONAL.md`` — task-level & dynamic tuning guidance (``profile_focus``, ``attempt_topics``,
+                        user hints from ``cell.additional_doc``, and controller-appended blocks such
+                        as layer seed inheritance and stage review feedback).
+
+Legacy ``cell.agents_template`` / ``AGENTS.md`` configurations remain fully supported.
 """
 
 from __future__ import annotations
@@ -23,6 +30,15 @@ AGENT_SLOTS = (
     "network",
     "workload_provenance",
 )
+ADDITIONAL_SLOTS = (
+    "task_id",
+    "profile_focus",
+    "attempt_topics",
+    "workload_provenance",
+    "keep_threshold",
+    "bench_command",
+)
+DEFAULT_DEVICE_SECTIONS = ("Environment", "GPU", "Profiling")
 SEEDS_DIR = "dataset/references/e2etool-seeds"
 TASK_ROLES = ("precision", "workload", "dump", "smoke", "noise", "baseline_table")
 
@@ -65,15 +81,149 @@ def agents_template(cfg, stage="layer"):
     return Path(value)
 
 
-def task_md_problems(text, sections):
+def device_doc(cfg, stage="layer"):
+    """Return the configured static DEVICE.md path for this stage, or None if not configured."""
+    value = (cfg.get("cell") or {}).get("device_doc")
+    if isinstance(value, dict):
+        value = value.get(stage) or value.get("default")
+    return Path(value) if value else None
+
+
+def additional_docs(cfg, stage_key="layer"):
+    """Return ordered unique static ADDITIONAL.md paths matching ``stage_key`` (e.g. ``block:moe``)."""
+    value = (cfg.get("cell") or {}).get("additional_doc")
+    if not value:
+        return []
+    if isinstance(value, str):
+        return [Path(value)]
+    if not isinstance(value, dict):
+        return []
+    stage = stage_of(stage_key)
+    ordered = []
+    seen = set()
+    for key in ("default", stage, stage_key):
+        raw = value.get(key)
+        if not raw:
+            continue
+        p = Path(raw)
+        norm = str(p)
+        if norm not in seen:
+            seen.add(norm)
+            ordered.append(p)
+    return ordered
+
+
+def render_additional_md(
+    task_id,
+    *,
+    profile_focus="",
+    attempt_topics="",
+    workload_provenance="",
+    keep_threshold="",
+    bench_command="",
+    notes="",
+):
+    """Render a clean task-level ADDITIONAL.md from structured task metadata."""
+    lines = [f"# Additional Tuning Guidance — {task_id}", ""]
+    if profile_focus:
+        lines.extend(["## Profiling Focus", "", str(profile_focus).strip(), ""])
+    if attempt_topics:
+        lines.extend(["## Attempt Topics", "", str(attempt_topics).strip(), ""])
+    if workload_provenance:
+        lines.extend(["## Workload Provenance", "", str(workload_provenance).strip(), ""])
+    if keep_threshold or bench_command:
+        lines.append("## Quick Reference")
+        lines.append("")
+        if keep_threshold:
+            lines.append(f"- Keep threshold: `{keep_threshold}`")
+        if bench_command:
+            lines.append(f"- Reference benchmark command: `{bench_command}`")
+        lines.append("")
+    if notes:
+        lines.extend(["## Additional Notes", "", str(notes).strip(), ""])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def parse_attempt_topics(text):
+    """Extract ``[(topic_id, description), ...]`` from ADDITIONAL.md or a comma/bullet list.
+
+    Supports:
+      * Markdown table rows under ``## Attempt Topics`` (``| `topic` | description |``)
+      * Bullet lines (``- `topic`: description`` or ``- topic — description``)
+      * Inline comma-separated topic lists (``front-gemm, routing, quant``)
+    """
+    if not text or not text.strip():
+        return []
+    lines = text.splitlines()
+    section_lines = []
+    in_section = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            heading = stripped.lstrip("#").strip().lower()
+            if "attempt" in heading and "topic" in heading:
+                in_section = True
+                continue
+            if in_section:
+                break
+        elif in_section:
+            section_lines.append(line)
+    target = section_lines if section_lines else lines
+
+    topics = []
+    seen = set()
+
+    def _add(raw_id, desc=""):
+        slug = re.sub(r"[^a-z0-9_-]+", "-", raw_id.strip().lower()).strip("-_")
+        if not slug or slug in ("topic", "file", "focus", "e-g") or slug in seen:
+            return
+        seen.add(slug)
+        topics.append((slug, desc.strip() or raw_id.strip()))
+
+    for line in target:
+        s = line.strip()
+        if not s or s.startswith("<!--"):
+            continue
+        # Markdown table row: | `topic` | focus | or | `topic` | `topics/x.md` | focus |
+        if s.startswith("|") and s.endswith("|"):
+            cells = [c.strip().strip("`") for c in s.strip("|").split("|")]
+            if not cells or all(set(c) <= {"-", ":"} for c in cells):
+                continue
+            if cells[0].lower() in ("topic", "id", "name"):
+                continue
+            desc = cells[-1] if len(cells) >= 2 else cells[0]
+            _add(cells[0], desc)
+            continue
+        # Bullet line: - `topic`: description  OR  - topic: description
+        m = re.match(r"^[-*+]\s+`?([A-Za-z0-9_.-]+)`?\s*(?:[:—–-]\s*(.*))?$", s)
+        if m:
+            _add(m.group(1), m.group(2) or m.group(1))
+            continue
+        # Inline "Suggested attempt topics: a, b, c" or plain comma-separated line inside Attempt Topics
+        if in_section or "attempt_topics" in s.lower() or "suggested topics" in s.lower():
+            payload = s.split(":", 1)[1] if ":" in s else s
+            payload = re.sub(r"^\s*e\.g\.?\s*", "", payload, flags=re.IGNORECASE)
+            if "," in payload:
+                for part in payload.split(","):
+                    clean = part.strip().strip("`").strip(".")
+                    if clean:
+                        _add(clean, clean)
+    return topics
+
+
+def doc_section_problems(text, sections, filename="TASK.md"):
     headings = [
         line.lstrip("#").strip().lower() for line in text.splitlines() if line.startswith("#")
     ]
     return [
-        f"TASK.md has no '{name}' section (use a Markdown heading like '## {name}', not inline bold)"
+        f"{filename} has no '{name}' section (use a Markdown heading like '## {name}', not inline bold)"
         for name in sections
         if not any(name.lower() in h for h in headings)
     ]
+
+
+def task_md_problems(text, sections):
+    return doc_section_problems(text, sections, filename="TASK.md")
 
 
 BENCH_CALL = re.compile(r"([\w./-]+\.py)\s+--task\s+([A-Za-z0-9_.-]+)")
@@ -180,7 +330,7 @@ def validate_task_contract(contract, stage_key, request, base):
             _check_cuda_graph_smoke(_json(roles["smoke"], base), tid)
         if "precision" in roles:
             _check_negative_controls(_json(roles["precision"], base), tid)
-        for doc_key in ("task_md", "agents_md"):
+        for doc_key in ("task_md", "device_md", "additional_md", "agents_md"):
             if contract.get(doc_key):
                 _load(contract[doc_key], base)
         return
@@ -241,6 +391,68 @@ def validate_task_contract(contract, stage_key, request, base):
         problems.append(f"TASK.md must point the layer at its operator seeds in repo/{SEEDS_DIR}")
     require(not problems, f"{tid}: " + "; ".join(problems))
 
+    stage = stage_of(stage_key)
+    cell_cfg = cfg.get("cell") or {}
+    dev_path = device_doc(cfg, stage)
+    has_legacy_template = bool(cell_cfg.get("agents_template"))
+
+    if dev_path is not None:
+        require(dev_path.is_file(), f"{tid}: configured cell.device_doc does not exist: {dev_path}")
+        dev_text = dev_path.read_text()
+        require(bool(dev_text.strip()), f"{tid}: configured cell.device_doc is empty: {dev_path}")
+        dev_sections = (cell_cfg.get("preflight") or {}).get(
+            "required_device_sections", list(DEFAULT_DEVICE_SECTIONS)
+        )
+        dev_problems = doc_section_problems(dev_text, dev_sections, filename="DEVICE.md")
+        require(not dev_problems, f"{tid}: " + "; ".join(dev_problems))
+
+        has_additional = bool(contract.get("additional_md")) or isinstance(
+            contract.get("additional_slots"), dict
+        )
+        has_legacy_agents = bool(contract.get("agents_md")) and isinstance(
+            contract.get("agents_slots"), dict
+        )
+        require(
+            has_additional or has_legacy_agents,
+            f"{tid}: additional_md {{path,sha256}} or additional_slots required when cell.device_doc is configured",
+        )
+        if contract.get("additional_md"):
+            add_text = Path(_load(contract["additional_md"], base)).read_text()
+            require(bool(add_text.strip()), f"{tid}: additional_md is empty")
+        if isinstance(contract.get("additional_slots"), dict):
+            aslots = contract["additional_slots"]
+            if aslots.get("task_id") is not None:
+                require(aslots.get("task_id") == tid, f"{tid}: additional_slots.task_id differs")
+            if aslots.get("keep_threshold") is not None:
+                require(
+                    aslots.get("keep_threshold") == pct(keep),
+                    f"{tid}: additional_slots.keep_threshold differs",
+                )
+            for req_key in ("profile_focus", "attempt_topics"):
+                val = aslots.get(req_key)
+                require(
+                    isinstance(val, str) and bool(val.strip()),
+                    f"{tid}: additional_slots.{req_key} must be non-empty text",
+                )
+            bench = bench_problems(aslots.get("bench_command"))
+            require(not bench, f"{tid}: " + "; ".join(bench))
+        if has_legacy_template and contract.get("agents_md"):
+            require(
+                isinstance(contract.get("agents_slots"), dict),
+                f"{tid}: agents_slots required alongside agents_md",
+            )
+            slots = contract["agents_slots"]
+            require(slots.get("task_id") == tid, f"{tid}: agents_slots.task_id differs")
+            require(slots.get("keep_threshold") == pct(keep), f"{tid}: agents keep_threshold differs")
+            bench = bench_problems(slots.get("bench_command"))
+            require(not bench, f"{tid}: " + "; ".join(bench))
+            expected = render_agents(agents_template(cfg, stage).read_text(), slots)
+            require(
+                Path(_load(contract["agents_md"], base)).read_text() == expected,
+                f"{tid}: AGENTS.md is not the campaign template rendered with agents_slots",
+            )
+        return
+
     require(
         contract.get("agents_md") and isinstance(contract.get("agents_slots"), dict),
         f"{tid}: agents_md and agents_slots required; render AGENTS.md with `run.py render-agents`",
@@ -251,7 +463,7 @@ def validate_task_contract(contract, stage_key, request, base):
 
     bench = bench_problems(slots.get("bench_command"))
     require(not bench, f"{tid}: " + "; ".join(bench))
-    expected = render_agents(agents_template(cfg, stage_of(stage_key)).read_text(), slots)
+    expected = render_agents(agents_template(cfg, stage).read_text(), slots)
     require(
         Path(_load(contract["agents_md"], base)).read_text() == expected,
         f"{tid}: AGENTS.md is not the campaign template rendered with agents_slots",

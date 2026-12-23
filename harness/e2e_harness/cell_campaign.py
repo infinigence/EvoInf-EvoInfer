@@ -246,7 +246,7 @@ class Campaign:
             target.write_text(rendered)
 
     def prepare(self):
-        from .cell_driver import append_agents_block, hours_setting, link_skills, preflight_cell
+        from .cell_driver import append_dynamic_guidance, hours_setting, link_skills, preflight_cell
         from .cell_skills import install_cell_skills
 
         self.materialize()
@@ -302,13 +302,13 @@ class Campaign:
                 "- `stop` is honored after `min_hours` (or earlier only when `floor_proven: true` with evidence).\n"
                 "- `extend` requests additional time up to `max_hours` when active improvements remain."
             )
-            append_agents_block(self.agent_dir, "Autonomous Stop / Continue Protocol", body)
+            append_dynamic_guidance(self.agent_dir, "Autonomous Stop / Continue Protocol", body)
         correctness_mode = (
             self.request.get("correctness_mode")
             or (self.request["config"].get("gates") or {}).get("correctness_mode", "strict")
         )
         if correctness_mode == "semantic":
-            append_agents_block(
+            append_dynamic_guidance(
                 self.agent_dir,
                 "Correctness Policy (Semantic Mode)",
                 "Bit-exact (0-ULP) parity is NOT required for this campaign.\n"
@@ -335,7 +335,7 @@ class Campaign:
             if prior_dec.get("avoid"):
                 plines.append("- Dead ends / saturated targets to avoid (`avoid`):")
                 plines.extend(f"  - {item}" for item in prior_dec["avoid"])
-            append_agents_block(
+            append_dynamic_guidance(
                 self.agent_dir,
                 f"Round {rnd} Guidance (from Round {rnd - 1} Decision)",
                 "\n".join(plines),
@@ -369,7 +369,7 @@ class Campaign:
                 lines.append("- Task & test-case audit notes:")
                 lines.extend(f"  - Issue: {item}" for item in audit.get("issues", []))
                 lines.extend(f"  - Recommendation: {item}" for item in audit.get("recommendations", []))
-            append_agents_block(
+            append_dynamic_guidance(
                 self.agent_dir,
                 f"Stage Review Feedback (Pass {pass_no})",
                 "\n".join(lines),
@@ -410,14 +410,86 @@ class Campaign:
                 if name not in have:
                     f.write(name + "\n")
 
+    def _stage_key(self):
+        stage = self.request.get("stage", "layer")
+        if stage == "block" and self.request.get("block_id"):
+            return f"block:{self.request['block_id']}"
+        if stage == "layer" and self.request.get("layer_variant"):
+            return f"layer:{self.request['layer_variant']}"
+        if stage == "route" and self.request.get("route_id"):
+            return f"route:{self.request['route_id']}"
+        return self.request.get("contract_key") or stage
+
     def deliver_task_docs(self):
-        for field, name in (("task_md", "TASK.md"), ("agents_md", "AGENTS.md")):
-            item = self.contract.get(field)
-            if item:
-                shutil.copyfile(item["path"], self.agent_dir / name)
+        from .task_contract import additional_docs, device_doc, render_additional_md
+
+        # 1. Frozen operator/layer contract (TASK.md)
+        task_item = self.contract.get("task_md")
+        if task_item:
+            shutil.copyfile(task_item["path"], self.agent_dir / "TASK.md")
+
+        # 2. Static hardware & profiling handbook (DEVICE.md)
+        dev_src = None
+        if self.contract.get("device_md"):
+            dev_src = Path(self.contract["device_md"]["path"])
+        else:
+            dev_src = device_doc(self.request.get("config") or {}, self.request.get("stage", "layer"))
+        delivered_device = False
+        if dev_src is not None and dev_src.is_file():
+            shutil.copyfile(dev_src, self.agent_dir / "DEVICE.md")
+            delivered_device = True
+
+        # 3. Task-level + static user + live-override ADDITIONAL.md
+        add_parts = []
+        if self.contract.get("additional_md"):
+            txt = Path(self.contract["additional_md"]["path"]).read_text().strip()
+            if txt:
+                add_parts.append(txt)
+        elif isinstance(self.contract.get("additional_slots"), dict):
+            s = self.contract["additional_slots"]
+            add_parts.append(
+                render_additional_md(
+                    s.get("task_id") or self.contract["task_id"],
+                    profile_focus=s.get("profile_focus", ""),
+                    attempt_topics=s.get("attempt_topics", ""),
+                    workload_provenance=s.get("workload_provenance", ""),
+                    keep_threshold=s.get("keep_threshold", ""),
+                    bench_command=s.get("bench_command", ""),
+                    notes=s.get("notes", ""),
+                ).strip()
+            )
+        for p in additional_docs(self.request.get("config") or {}, self._stage_key()):
+            if p.is_file():
+                txt = p.read_text().strip()
+                if txt:
+                    add_parts.append(txt)
+        if len(self.attempt.parents) >= 3:
+            live_add = self.attempt.parents[2] / "additional_override.md"
+            if live_add.is_file():
+                txt = live_add.read_text().strip()
+                if txt:
+                    add_parts.append(txt)
+        if add_parts or delivered_device:
+            body = "\n\n---\n\n".join(add_parts) if add_parts else (
+                f"# Additional Tuning Guidance — {self.contract['task_id']}\n"
+            )
+            (self.agent_dir / "ADDITIONAL.md").write_text(body.rstrip() + "\n")
+
+        # 4. Legacy AGENTS.md (or concise 3-doc pointer for CLIs that auto-read AGENTS.md)
+        agents_item = self.contract.get("agents_md")
+        if agents_item:
+            shutil.copyfile(agents_item["path"], self.agent_dir / "AGENTS.md")
+        elif delivered_device and not (self.agent_dir / "AGENTS.md").exists():
+            (self.agent_dir / "AGENTS.md").write_text(
+                f"# Cell Instructions — {self.contract['task_id']}\n\n"
+                "Read these three documents in order before editing or running any kernel:\n"
+                "1. `TASK.md` — frozen operator/layer contract, workloads, scoring, and correctness rules.\n"
+                "2. `DEVICE.md` — hardware environment, GPU execution commands, and profiling handbook.\n"
+                "3. `ADDITIONAL.md` — task-specific profiling focus, attempt topics, and dynamic guidance.\n"
+            )
 
     def stage_seeds(self):
-        from .cell_driver import append_agents_block
+        from .cell_driver import append_dynamic_guidance
         from .evidence import required_block_seeds
 
         seeds = self.request.get("seeds") or []
@@ -427,7 +499,7 @@ class Campaign:
             (self.request.get("config", {}).get("gates") or {}).get("require_layer_seed_inheritance", True)
         )
         if stage in ("block", "route"):
-            append_agents_block(
+            append_dynamic_guidance(
                 self.agent_dir,
                 "Forward-Compute-Only Scope",
                 "Optimize ONLY forward-pass compute inside this operator/route task.\n"
@@ -436,7 +508,7 @@ class Campaign:
             )
         if not seeds:
             if stage == "layer":
-                append_agents_block(
+                append_dynamic_guidance(
                     self.agent_dir,
                     "Forward-Compute-Only Scope",
                     "Optimize ONLY forward-pass compute and in-layer collectives inside the decoder layer.\n"
@@ -553,7 +625,7 @@ class Campaign:
                     "`'inherited'`, `'superseded'`, or `'rejected'` (non-empty `reason` required for "
                     "`'superseded'` / `'rejected'`)."
                 )
-            append_agents_block(
+            append_dynamic_guidance(
                 self.agent_dir,
                 "Mandatory Block-Seed Inheritance & Forward-Compute-Only Scope",
                 "\n".join(lines),
@@ -1075,6 +1147,20 @@ def standalone(args):
 
     bundle = freeze_skills(cfg, out / "snapshots" / "skills")
     skills_path, selected = stage_skills(bundle, args.stage, out)
+    contract = {
+        "task_id": args.task_id,
+        "benchmarks_sha": "standalone",
+        "workload_ids": [],
+        "task_md": file_ref(Path(args.task_md).resolve()),
+    }
+    if getattr(args, "device_md", None):
+        contract["device_md"] = file_ref(Path(args.device_md).resolve())
+    if getattr(args, "additional_md", None):
+        contract["additional_md"] = file_ref(Path(args.additional_md).resolve())
+    if getattr(args, "agents_md", None):
+        contract["agents_md"] = file_ref(Path(args.agents_md).resolve())
+    if not contract.get("device_md") and not contract.get("agents_md") and not (cfg.get("cell") or {}).get("device_doc"):
+        raise ValueError("provide --device-md, --agents-md, or configure cell.device_doc in campaign.json")
     request = {
         "run_id": "standalone",
         "job_id": f"cell.{args.stage}.{args.task_id}",
@@ -1089,15 +1175,7 @@ def standalone(args):
         "optimizer_workspace": cfg["optimizer"]["repo"],
         "optimizer_python": cfg["optimizer"].get("python", sys.executable),
         "gpu_ids": [g for g in args.gpus.split(",") if g] if args.gpus else [],
-        "task_contracts": [
-            {
-                "task_id": args.task_id,
-                "benchmarks_sha": "standalone",
-                "workload_ids": [],
-                "task_md": file_ref(Path(args.task_md).resolve()),
-                "agents_md": file_ref(Path(args.agents_md).resolve()),
-            }
-        ],
+        "task_contracts": [contract],
         "seeds": seeds,
         "vars": dict(v.split("=", 1) for v in args.var),
         "skills": selected,

@@ -70,7 +70,11 @@ precision_contract = {"evaluator_sha256": sha256(<op>/eval.py), "gate": {...}, "
 
 ## 3. 调优 Cell（`block.*` 与 `layer`）
 
-- Cell 启动器（`python3 -m e2e_harness.hiker.cell`）负责渲染优化器运行配置，确保 `<optimizer>/runs` 目录存在（满足只读仓库 overlay 挂载需求），将冻结的 cell skills 放入 `hiker-run/.agent-home/claude/skills/`；传入 `--seeds-manifest {seeds_manifest}` 时，还会把所有已通过的上游 `block.*` 最优算子同步放入容器内的 `hiker-run/.agent-home/claude/e2etool-seeds/`，并生成 `e2etool-layer-seeds` 技能指引。
+- **三文档体系与 run-local `flow/` 注入**：每个调优 Cell 在 `hiker-run/e2e/` 下接收职责解耦的三份文档：
+  1. `TASK.md`——冻结的算子/整层契约（workload、计分、精度门控与硬规则）；
+  2. `DEVICE.md`——静态硬件、容器环境、`hiker gpu-run` 规范与 NCU/IKET/nsys Profiling 手册（来自 `campaign.json -> cell.device_doc`）；
+  3. `ADDITIONAL.md`——任务级 `profile_focus`/`attempt_topics`、用户静态/热追加调优指导（`cell.additional_doc` / `additional_override.md`）以及控制器动态追加块（如整层继承清单、Review 反馈等）。
+  Cell 启动器（`python3 -m e2e_harness.hiker.cell`）会自动生成 run-local `hiker-run/flow/{flow.py, prompts/round.md}`（配置 `flow.dir: flow`，**零改动 EvoKernel 核心代码**），将三文档强绑定进每轮 Prompt 并初始化 `state/{STATE.md, JOURNAL.md, attempts/SKILL.md, profiles/, tools/}`；当 `ops/<task>/timings.csv` 已覆盖全部 workload 时自动设置 `seed_eval: false` 跳过 `prepare_baseline()`；启动前强校验全部 Skill（含 `<optimizer>/skills/*`）非空及所需多卡/挂载/非 root 补丁能力；确保 `<optimizer>/runs` 目录存在，将冻结的 cell skills 放入 `hiker-run/.agent-home/claude/skills/`；传入 `--seeds-manifest {seeds_manifest}` 时，还会把所有已通过的上游 `block.*` 最优算子同步放入容器内的 `hiker-run/.agent-home/claude/e2etool-seeds/`，并生成 `e2etool-layer-seeds` 技能指引。
 - **强制块级算子继承（`block.* -> layer`）**：在 `gates.require_layer_seed_inheritance` 为 `true`（默认开启）时，`layer` Cell **必须**继承 `~/.claude/e2etool-seeds/` 中的全部已通过 `block.*` 最优内核，并在提交根目录提交 `inherited_seeds.json`。账本收集器（`e2e_harness.hiker.ledger`）会自动从权威评测提交中提取该回执，控制器门控会拒绝任何静默丢弃块级最优解的 `layer` 结果。
 - **仅限 `forward()` 计算范围**：优化严格限定在 `forward()` 内部的计算与层内集合通信；推理框架的元数据准备、KV/页表规划与跨层 Host 记账不在调优范围内。
 - **防作弊规则**：候选内核必须严格在当前 stream 上运行，**禁止新建额外 stream**、**禁止跨调用 event 软件流水线**、**禁止依赖调用计数或奇偶状态**。跨调用流水线利用了评测链预填充输入，无法在真实自回归解码中运行。

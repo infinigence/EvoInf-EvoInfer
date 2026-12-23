@@ -522,13 +522,16 @@ same-phase tensors (never reboot per matrix case and never use torch.randn); mod
 block_id for every tuned block in every case.
 Return ONE task contract per tuned block ('block:<id>', with block_id) and one for 'layer'.
 Every contract carries engine_binding=<the block's symbol>, task_md={{path,sha256}},
-agents_md={{path,sha256}}, agents_slots={{...}} and recipe_evidence with precision, workload, dump,
-smoke, noise and baseline_table, each {{path,sha256}}:
+task-level additional_md={{path,sha256}} + additional_slots={{task_id,profile_focus,attempt_topics,workload_provenance,keep_threshold,bench_command?}}
+(or legacy agents_md/agents_slots if cell_policy uses agents_template instead of device_doc),
+and recipe_evidence with precision, workload, dump, smoke, noise and baseline_table, each {{path,sha256}}:
 - smoke: {{passed:true, workloads:[every workload id]}} from the frozen evaluator scoring an
   identity candidate; a harness that cannot run unchanged is not a task.
 - noise: {{runs:>=2, per_workload:{{id: relative run-to-run spread}}, keep_threshold}} from running the
   baseline as the candidate at least twice; keep_threshold must be at least the p90 spread.
-- baseline_table: {{unit, per_workload:{{id: baseline time}}}}.
+- baseline_table: {{unit, per_workload:{{id: baseline time}}}} — ALSO write these measured baseline
+  latencies into `<op>/timings.csv` (`workload,baseline_ms,sol_ms`) for Hiker ops so tuning cells
+  can skip `prepare_baseline()` (`seed_eval: false`) and run zero-patch on upstream EvoKernel.
 - precision: {{tolerance, engine_reference, negative_controls?}}: bounds calibrated against the
   engine's own recorded output using an engine-faithful quantized reference (never a slow
   dequantized loop); every injected negative-control bug must fail the gate.
@@ -540,15 +543,19 @@ smoke, noise and baseline_table, each {{path,sha256}}:
   1 long + rest short, 2 long + rest short, mixed bimodal / uniform long); seq_len-invariant /
   fixed-top-k attention blocks emphasize batch width, padding, and fixed-k/state occupancy; plus
   padded, skewed, all-zero and identical-row cases and a fast subset for the development loop.
-TASK.md (sections {sections}) states the serving configuration and operation chain, the
-timing method (graph replay, calls interleaving layers so weights do not stay in L2), the
-noise numbers and the keep rule (beat the best by more than keep_threshold on >= 6 points),
-every workload with its baseline time, the engine entry by symbol, and where to start: a prior
-judged best if one exists; for the layer, the seeds staged in repo/{SEEDS_DIR}/
-(the operator blocks' judged bests; the first submission composes them).
-AGENTS.md is never written by hand or copied from another cell: render it with
-`python3 harness/run.py render-agents request.cell_policy slots.json --out <task>/AGENTS.md`
-and return the same slots. {flow_rule}
+  Store recorded tensors in a canonical read-only `bench_assets/{{capture,docs,baselines,references}}`
+  root (mounted read-only inside eval containers) rather than ad-hoc unmounted attempt paths.
+TASK.md (sections {sections}) states ONLY the frozen operator/layer contract: serving configuration
+and operation chain, timing method (graph replay, calls interleaving layers so weights do not stay
+in L2), noise numbers and keep rule (beat the best by more than keep_threshold on >= 6 points),
+every workload with its baseline time, engine entry by symbol, and where to start (a prior judged
+best if one exists; for the layer, the seeds staged in repo/{SEEDS_DIR}/).
+Hardware, GPU commands, and NCU/IKET/nsys profiling instructions live in the campaign's static
+`DEVICE.md` (`cell.device_doc`). Render task-level `ADDITIONAL.md` (`profile_focus`, `attempt_topics`,
+`workload_provenance`) with:
+`python3 harness/run.py render-additional slots.json --out <task>/ADDITIONAL.md`
+(or if `request.cell_policy` uses legacy `agents_template`, render `AGENTS.md` with
+`python3 harness/run.py render-agents request.cell_policy slots.json --out <task>/AGENTS.md`). {flow_rule}
 With cell.driver configured, block/layer/route stages run without you: the controller holds
 each cell for its wall clock.
 """

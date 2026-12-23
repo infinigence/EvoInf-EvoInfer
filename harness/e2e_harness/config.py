@@ -451,8 +451,10 @@ def load_config(path):
 
 
 def referenced_files(cfg):
-    """{path: sha256} of every file the config reads by reference: @path values and the
-    AGENTS.md templates. The run's identity pins them, so a template cannot change mid-run."""
+    """{path: sha256} of every file the config reads by reference: @path values, DEVICE.md
+    docs, and legacy AGENTS.md templates. The run's identity pins them so static hardware/runtime
+    manuals cannot silently change mid-run (``cell.additional_doc`` is intentionally not pinned
+    so operators can add dynamic tuning guidance across rounds)."""
     paths = set()
 
     def walk(value):
@@ -466,8 +468,10 @@ def referenced_files(cfg):
             paths.add(value[1:])
 
     walk(cfg)
-    template = (cfg.get("cell") or {}).get("agents_template")
-    paths |= set(template.values()) if isinstance(template, dict) else {template} if template else set()
+    cell = cfg.get("cell") or {}
+    for key in ("device_doc", "agents_template"):
+        ref = cell.get(key)
+        paths |= set(ref.values()) if isinstance(ref, dict) else {ref} if ref else set()
     return {p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in sorted(paths) if Path(p).is_file()}
 
 

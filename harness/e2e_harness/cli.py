@@ -168,7 +168,7 @@ def main(argv=None):
         "--visible-root", required=True, help="the cell directory's path inside the agent runtime"
     )
     cell_cmd = commands.add_parser(
-        "stage-cell", help="preflight a prepared cell's AGENTS.md / TASK.md before any agent starts"
+        "stage-cell", help="preflight a prepared cell's TASK.md / DEVICE.md / AGENTS.md before any agent starts"
     )
     cell_cmd.add_argument("policy", help="request.cell_policy JSON")
     cell_cmd.add_argument("--cell-dir", required=True)
@@ -179,7 +179,9 @@ def main(argv=None):
     one.add_argument("--stage", choices=["block", "layer", "route"], required=True)
     one.add_argument("--task-id", required=True)
     one.add_argument("--task-md", required=True)
-    one.add_argument("--agents-md", required=True)
+    one.add_argument("--device-md", default=None, help="DEVICE.md path (defaults to cell.device_doc in config)")
+    one.add_argument("--additional-md", default=None, help="optional task-level ADDITIONAL.md path")
+    one.add_argument("--agents-md", default=None, help="legacy AGENTS.md path")
     one.add_argument("--out", required=True, help="new directory for this cell's attempt")
     one.add_argument("--model", help="model checkout the cell starts from (default: model.repo)")
     one.add_argument(
@@ -194,12 +196,17 @@ def main(argv=None):
         "--prepare-only", action="store_true", help="build and preflight the cell, launch nothing"
     )
     render = commands.add_parser(
-        "render-agents", help="render a task's AGENTS.md from the campaign template and slots"
+        "render-agents", help="render a task's legacy AGENTS.md from the campaign template and slots"
     )
     render.add_argument("policy", help="request.cell_policy JSON")
     render.add_argument("slots", help="JSON object with the template slots")
     render.add_argument("--out", required=True)
     render.add_argument("--stage", choices=["block", "layer", "route"], default="layer")
+    render_add = commands.add_parser(
+        "render-additional", help="render a task-level ADDITIONAL.md from structured slots JSON"
+    )
+    render_add.add_argument("slots", help="JSON object with task_id, profile_focus, attempt_topics, etc.")
+    render_add.add_argument("--out", required=True)
     pf = commands.add_parser(
         "preflight",
         help="validate a stage attempt's result.json, receipts, and git state before exiting",
@@ -343,6 +350,22 @@ def main(argv=None):
         text = render_agents(template.read_text(), read_json(args.slots))
         Path(args.out).write_text(text)
         print(json.dumps({"agents_md": str(Path(args.out).resolve())}))
+        return 0
+    if args.command == "render-additional":
+        from .task_contract import render_additional_md
+
+        slots = read_json(args.slots)
+        text = render_additional_md(
+            slots.get("task_id", "task"),
+            profile_focus=slots.get("profile_focus", ""),
+            attempt_topics=slots.get("attempt_topics", ""),
+            workload_provenance=slots.get("workload_provenance", ""),
+            keep_threshold=slots.get("keep_threshold", ""),
+            bench_command=slots.get("bench_command", ""),
+            notes=slots.get("notes", ""),
+        )
+        Path(args.out).write_text(text)
+        print(json.dumps({"additional_md": str(Path(args.out).resolve())}))
         return 0
     if args.command == "stage-skills":
         from .cell_skills import install_cell_skills
