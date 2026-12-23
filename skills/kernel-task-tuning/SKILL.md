@@ -26,26 +26,30 @@ tuning cells (`block.*`, `layer`, `route`) for large-model inference.
 
 ## 1. Core Principles
 
-1. **Default operator-to-layer pipeline (with mandatory block inheritance)**: Optimize high-share
-   rank-local operator blocks (attention, MoE, dense FFN) first, then **mandatorily inherit and
-   compose every passing `block.*` winner** into the **whole decoder layer including collectives
-   (`layer`)** (enforced by `gates.require_layer_seed_inheritance=true` via `inherited_seeds.json`;
-   never restart `layer` from raw unoptimized `reference.py` and discard block wins), followed by
-   optional composite routes (such as speculative draft), integration, and matched end-to-end A/B
-   testing. Framework/host tuning (`serving_opt`) stays disabled unless explicitly opted in.
+1. **Coarse-grained functional block decomposition -> layer pipeline**: Partition blocks along
+   **communication boundaries** into complete rank-local functional blocks (e.g., full MoE block
+   covering front projection + router + quant + routed experts + shared expert + back projection;
+   full attention block) rather than tiny fragmented sub-ops, so kernel agents can fuse across
+   sub-operator boundaries. Then mount **all passing `block.*` results** into the **whole decoder
+   layer including collectives (`layer`)** (via `ADDITIONAL.md` / `e2etool-seeds/`) so `layer`
+   selects and composes the best block kernels and adds cross-block/collective fusion on top,
+   followed by optional composite routes, integration, and matched end-to-end A/B testing.
+   Framework/host tuning (`serving_opt`) stays disabled unless explicitly opted in.
 2. **Forward-compute-only scope (no metadata optimization)**: Operator and layer tuning (`block.*`,
    `layer`, `route`) covers **only** forward-pass compute kernels and in-layer collectives
    (attention, MoE/FFN, norms, activations, quantization, residuals, TP/EP/DP collectives).
    Serving-framework metadata preparation, KV/page-table planning, and cross-layer host bookkeeping
    are **explicitly out of scope** — consume already-prepared metadata tensors as read-only inputs
    to `forward()`.
-3. **Engine-faithful quantized reference (anti-fake-speedup)**: Every task's `reference` must run
-   the serving engine's actual quantized execution path, weight layout, and latency profile.
-   **Never** replace quantized production kernels with a slow dequantized Python reference loop,
-   and **never** insert extra per-call `workspace.zero_()`, `.contiguous()`, or `.clone()` calls
-   inside `run()` that the stock serving engine only executes once during setup — doing so creates
-   phantom single-block speedups that vanish when composed into `layer` or integrated into serving.
-   Cross-check single-block `reference` paths against the whole-layer reference and `r0.baseline`.
+3. **Engine-faithful quantized reference (anti-fake-speedup & latency/kernel parity)**: Every
+   task's `reference` must run the serving engine's actual quantized execution path, weight layout,
+   and latency profile. **Never** replace quantized production kernels with a slow dequantized
+   Python reference loop, and **never** insert extra per-call `workspace.zero_()`, `.contiguous()`,
+   or `.clone()` calls inside `run()` that the stock serving engine only executes once during
+   setup. During capture smoke validation, run `eval.py --profile-smoke` to record `top_kernels`
+   in `smoke.json` (blocking silent fallback kernels) and record `serving_profile_ms` in
+   `baseline_table.json` to prove offline baseline latency matches live `r0.baseline` within
+   `gates.baseline_parity_bounds` (default `[0.5, 2.0]`).
 4. **Read-only weights, never copied**: Load per-rank weight shards directly from the
    read-only `<checkpoint>` mount and apply the engine's own weight post-processing. Never
    copy checkpoints into task or cell directories.

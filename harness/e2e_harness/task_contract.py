@@ -287,6 +287,82 @@ def _check_cuda_graph_smoke(smoke, tid):
             )
 
 
+def _check_smoke_kernels(smoke, tid, gates):
+    """Reject silent reference fallbacks (e.g. quantized op silently falling back to Triton BF16)."""
+    if not isinstance(smoke, dict):
+        return
+    top_kernels = smoke.get("top_kernels")
+    if not top_kernels:
+        return
+    names = []
+    for entry in top_kernels:
+        if isinstance(entry, str):
+            names.append(entry)
+        elif isinstance(entry, dict) and entry.get("name"):
+            names.append(str(entry["name"]))
+    if not names:
+        return
+
+    forbidden = list(gates.get("forbidden_reference_kernels") or []) + list(smoke.get("forbidden_kernels") or [])
+    for pat in forbidden:
+        rx = re.compile(pat, re.IGNORECASE)
+        hits = [n for n in names if rx.search(n)]
+        if hits:
+            raise ValueError(
+                f"{tid}: reference smoke top_kernels matched forbidden fallback pattern {pat!r}: {hits[:3]}; "
+                "fix reference.py so it executes the serving engine's real production kernel path"
+            )
+
+    required = list(smoke.get("required_kernels") or [])
+    if required:
+        matched_any = any(
+            re.search(pat, n, re.IGNORECASE) for pat in required for n in names
+        )
+        if not matched_any:
+            raise ValueError(
+                f"{tid}: reference smoke top_kernels {names[:5]} matched none of required_kernels {required}; "
+                "reference.py may have silently fallen back to a non-production path"
+            )
+
+
+def _to_ms(value: float, unit: str) -> float:
+    u = str(unit or "ms").strip().lower()
+    if u in ("us", "usec", "microsecond", "microseconds"):
+        return value / 1000.0
+    if u in ("s", "sec", "second", "seconds"):
+        return value * 1000.0
+    return value
+
+
+def _check_baseline_latency_parity(table_doc, workloads, tid, gates):
+    """When ``baseline_table.serving_profile_ms`` is provided, verify offline baseline latency is
+    within ``gates.baseline_parity_bounds`` (default [0.5, 2.0]) of the live serving profile."""
+    if not isinstance(table_doc, dict):
+        return
+    serving_ms = table_doc.get("serving_profile_ms")
+    if serving_ms is None:
+        return
+    if isinstance(serving_ms, bool) or not isinstance(serving_ms, (int, float)) or serving_ms <= 0:
+        raise ValueError(f"{tid}: baseline_table.serving_profile_ms must be a positive number")
+    per = table_doc.get("per_workload") or {}
+    unit = table_doc.get("unit", "ms")
+    vals = sorted(_to_ms(float(per[w]), unit) for w in workloads if w in per)
+    if not vals:
+        return
+    median_ms = vals[len(vals) // 2]
+    ratio = median_ms / float(serving_ms)
+    low, high = gates.get("baseline_parity_bounds") or [0.5, 2.0]
+    if ratio < float(low) or ratio > float(high):
+        justification = str(table_doc.get("parity_justification") or "").strip()
+        if justification and not gates.get("strict_baseline_parity", True):
+            return
+        raise ValueError(
+            f"{tid}: offline baseline median {median_ms:.4f} ms diverges from serving_profile_ms "
+            f"{float(serving_ms):.4f} ms (ratio={ratio:.2f}x outside [{low}, {high}]); "
+            "check for silent fallback or extra per-call overhead in reference.py"
+        )
+
+
 def _check_negative_controls(precision, tid):
     from .evidence import require
 
@@ -327,7 +403,11 @@ def validate_task_contract(contract, stage_key, request, base):
                 f"{tid}: smoke must show the frozen evaluator passing an identity candidate on every workload",
             )
         if "smoke" in roles:
-            _check_cuda_graph_smoke(_json(roles["smoke"], base), tid)
+            smoke_data = _json(roles["smoke"], base)
+            _check_cuda_graph_smoke(smoke_data, tid)
+            _check_smoke_kernels(smoke_data, tid, cfg.get("gates") or {})
+        if "baseline_table" in roles:
+            _check_baseline_latency_parity(_json(roles["baseline_table"], base), workloads, tid, cfg.get("gates") or {})
         if "precision" in roles:
             _check_negative_controls(_json(roles["precision"], base), tid)
         for doc_key in ("task_md", "device_md", "additional_md", "agents_md"):
@@ -346,6 +426,7 @@ def validate_task_contract(contract, stage_key, request, base):
         "workload; a task the harness cannot run unchanged is not frozen",
     )
     _check_cuda_graph_smoke(smoke, tid)
+    _check_smoke_kernels(smoke, tid, cfg.get("gates") or {})
     noise = _json(roles["noise"], base)
     per = noise.get("per_workload", {})
     require(
@@ -359,10 +440,12 @@ def validate_task_contract(contract, stage_key, request, base):
         keep >= p90,
         f"{tid}: keep_threshold {pct(keep)} is inside the measured p90 noise {pct(p90)}",
     )
-    table = _json(roles["baseline_table"], base).get("per_workload", {})
+    table_doc = _json(roles["baseline_table"], base)
+    table = table_doc.get("per_workload", {})
     require(workloads <= set(table), f"{tid}: baseline_table misses workloads")
     for w in workloads:
         number(table[w], f"baseline time of {w}", strict=True)
+    _check_baseline_latency_parity(table_doc, workloads, tid, cfg.get("gates") or {})
     precision = _json(roles["precision"], base)
     require(
         precision.get("tolerance") and precision.get("engine_reference"),
