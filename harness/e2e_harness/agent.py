@@ -551,14 +551,22 @@ and recipe_evidence with precision, workload, dump, smoke, noise and baseline_ta
   intra-batch KV length distributions scaled to max context (uniform short, uniform mid-short,
   1 long + rest short, 2 long + rest short, mixed bimodal / uniform long); seq_len-invariant /
   fixed-top-k attention blocks emphasize batch width, padding, and fixed-k/state occupancy; plus
-  padded, skewed, all-zero and identical-row cases and a fast subset for the development loop.
-  Store recorded tensors in a canonical read-only `bench_assets/{{capture,docs,baselines,references}}`
-  root (mounted read-only inside eval containers) rather than ad-hoc unmounted attempt paths.
+  padded, skewed, all-zero and identical-row cases.
+  Order the FIRST 4-6 lines of `workload.jsonl` as the representative `--quick` dev subset
+  (covering narrow, mid, widest, padded, and skewed/long-tail cases, since EvoKernel's
+  `selftest --quick` and `submit` pre-check slice the leading lines of `workload.jsonl`).
+  Store lightweight task assets under the canonical read-only `request.bench_assets_dir`
+  (`capture/`, `baselines/`, `references/`, `docs/` with sha256 `meta.json`) so eval containers
+  and agent profiling scripts share a single predictable path; read the target >= 3 layers'
+  weights on demand directly from the read-only model checkpoint (never copy checkpoint weights).
 TASK.md (sections {sections}) states ONLY the frozen operator/layer contract: serving configuration
-and operation chain, timing method (graph replay, calls interleaving layers so weights do not stay
-in L2), noise numbers and keep rule (beat the best by more than keep_threshold on >= 6 points),
-every workload with its baseline time, engine entry by symbol, and where to start (a prior judged
-best if one exists; for the layer, the seeds staged in repo/{SEEDS_DIR}/).
+and operation chain, exact operation semantics and input/output tensor shapes/dtypes/quantized
+scale swizzle layouts (so kernel agents never waste rounds reverse-engineering layouts), write-only
+output NaN pre-fill and non-zero rank/expert_offset gates when applicable, timing method (graph
+replay, calls interleaving >= 3 layers so weights do not stay in L2), noise numbers and keep rule
+(beat the best by more than keep_threshold on >= 6 points), every workload with its baseline time,
+engine entry by symbol, and where to start (a prior judged best if one exists; for the layer,
+all mounted upstream block results in `repo/{SEEDS_DIR}/`).
 Hardware, GPU commands, and NCU/IKET/nsys profiling instructions live in the campaign's static
 `DEVICE.md` (`cell.device_doc`). Render task-level `ADDITIONAL.md` (`profile_focus`, `attempt_topics`,
 `workload_provenance`) with:

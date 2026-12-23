@@ -871,6 +871,12 @@ class Controller:
                 f"directory, or record the change with run.py extend {self.root}",
             )
         self.skill_bundle = freeze_skills(self.cfg, self.root / "snapshots" / "skills")
+        # Canonical lightweight read-only asset package root (capture tensors, baseline source,
+        # optional reference seeds, and docs). Model weights stay at the read-only model.weights
+        # checkpoint and are never copied here.
+        self.bench_assets_dir = (self.root / "bench_assets").resolve()
+        for sub in ("capture", "baselines", "references", "docs"):
+            (self.bench_assets_dir / sub).mkdir(parents=True, exist_ok=True)
         if fresh:
             self.identity["skills_sha256"] = self.skill_bundle["sha256"]
             if not self.simulate:
@@ -1515,6 +1521,7 @@ class Controller:
                     "workspace": str(workspace),
                     "optimizer_workspace": str(private_optimizer),
                     "baseline_workspace": str(self.root / "snapshots" / "model"),
+                    "bench_assets_dir": str(self.bench_assets_dir),
                     "dependencies": dependency_results,
                     "feedback": feedback,
                     "task_contracts": task_contracts,

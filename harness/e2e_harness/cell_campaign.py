@@ -122,6 +122,11 @@ class Campaign:
 
     def values(self, seconds_left):
         req = self.request
+        bench_assets = str(req.get("bench_assets_dir") or "")
+        if not bench_assets and len(self.attempt.parents) >= 3:
+            cand_assets = self.attempt.parents[2] / "bench_assets"
+            if cand_assets.is_dir():
+                bench_assets = str(cand_assets.resolve())
         values = {
             "root": self.attempt / "cell",
             "attempt": self.attempt,
@@ -134,6 +139,7 @@ class Campaign:
             "optimizer": req["optimizer_workspace"],
             "model": req.get("workspace", ""),
             "baseline_model": req.get("baseline_workspace", ""),
+            "bench_assets": bench_assets,
             "python": req.get("optimizer_python", sys.executable),
             "gpus": ",".join(map(str, req.get("gpu_ids", []))),
             "seed_ref": self.seed_ref(),

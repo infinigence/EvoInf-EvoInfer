@@ -18,28 +18,36 @@ HIKER_DEVICE_DOC = """# Device, Runtime, and Profiling Handbook (`DEVICE.md`)
 
 > Static hardware, EvoKernel GPU execution, and profiling manual shared across all tuning cells
 > on this deployment. Operator-specific contracts live in `TASK.md`; task-specific profiling focus,
-> attempt topics, and dynamic controller feedback live in `ADDITIONAL.md`.
+> attempt topics, implementation constraints, and dynamic controller feedback live in `ADDITIONAL.md`.
 
 ## Environment & Mounts
-- **Container isolation**: Your coding-agent container has **no GPU** (`--network none` in eval containers).
-  Offline compilation (CuTe-DSL, Triton AST, Python syntax checks) runs directly in your container without a GPU lease.
-- **Read-only assets**: Model checkpoints and captured steady-state tensors are mounted read-only at
-  `/sol-execbench` (and any configured read-only asset paths). **Never copy weights or multi-GB dumps**
-  into `submit/` or the task directory.
-- **Runtime stack**: Replace this line with your exact eval container image & library versions
-  (e.g. PyTorch, CUDA, CuTe-DSL, Triton, FlashInfer, SGLang/vLLM).
+- **Container isolation**: Your coding-agent container has **no GPU** and **no Docker socket**.
+  Offline compilation (CuTe-DSL, Triton AST, `nvcc`, Python syntax checks) runs directly in your
+  container without leasing a GPU.
+- **Read-only model weights & lightweight task assets**:
+  - Model weights are mounted read-only at `/sol-execbench` (`HIKER_BENCH_REPO` = `model.weights`);
+    load ONLY the target layers on demand via `safetensors.safe_open` / `model.safetensors.index.json`
+    and apply the engine's post-load weight transform. **Never copy weights** into `submit/`, `state/`, or `/tmp`.
+  - Lightweight task assets (`capture/`, `baselines/`, `references/`, `docs/`) live under the
+    read-only `bench_assets/` directory (mounted identically in agent and GPU eval containers).
+- **Runtime stack**: Replace this line with your exact eval container image, Python binary, & library versions
+  (e.g. PyTorch, CUDA, CuTe-DSL, Triton, FlashInfer, SGLang/vLLM). Do not set `CUDA_VISIBLE_DEVICES`
+  or run `pip install` / `uv sync`.
 
 ## GPU Execution via EvoKernel (`hiker`)
-All GPU execution goes through EvoKernel's GPU daemon (`hiker-gpud`):
+All GPU execution goes through EvoKernel's GPU daemon (`hiker-gpud`, `--network none`, read-only task/asset mounts):
 
-- **Profiling / microbenchmarks**:
+- **Development, A/B microbenchmarks & profiling (`hiker gpu-run`)**:
   ```bash
   hiker gpu-run -o "$PWD/../state/logs/<name>.log" --timeout 1800 python3 "$PWD/../state/tools/bench.py"
   ```
-  - Always pass `-o` with an absolute path under the task directory (`$PWD/../state/logs/...`).
-  - **NEVER** put `--` before the command in `hiker gpu-run`.
+  - **Always pass `-o` with an absolute path under your task directory** (`$PWD/../state/logs/...`);
+    paths outside `<task_dir>` (including `/tmp`) fail with `rc=126`.
+  - **NEVER** put `--` before `<command>` (`hiker gpu-run -o ... -- python` fails with `rc=127`).
+    A `--` belonging to an inner tool (such as `run-iket ... -- python3 ...`) is fine.
   - Match multi-GPU tasks with `--gpus N` when running collective `layer` diagnostics.
-- **Fast iteration (quick workload subset)**:
+  - Do not hand-roll `eval.py` via `hiker gpu-run` to "score"; use `hiker selftest`.
+- **Fast iteration (leading representative quick subset of `workload.jsonl`)**:
   ```bash
   hiker selftest --quick --timeout 1800
   ```
@@ -47,55 +55,81 @@ All GPU execution goes through EvoKernel's GPU daemon (`hiker-gpud`):
   ```bash
   hiker selftest --full --timeout 3000
   ```
-- **Official submission & status**:
+- **Official submission & async status (never block with `--wait`)**:
   ```bash
-  hiker submit -m "concise summary of optimization and measured gain"
+  hiker submit -m "concise summary of optimization and measured speedup"
   hiker status
+  hiker status <ticket>
   ```
-- **Exit codes & timeouts**: Exit code `124` indicates command timeout; exit code `137` (`SIGKILL`)
-  indicates OOM or hard wall-cap kill. Leave at least 5 minutes before a round's cap to wrap up.
+  While an official `hiker submit` ticket runs asynchronously on the host broker, **do not wait
+  with `--wait`** — continue analyzing profiles, implementing the next optimization, or updating
+  `../state/attempts/`, and poll `hiker status` later.
+
+### EvoKernel Exit Codes & Time Limits
+- `selftest`: `0` = all evaluated workloads passed; `3` = one or more workloads failed (check `detail.csv` & `eval.log`).
+- `submit`: `0` = quick pre-check passed & queued; `4` = quota/interval limit; `5` = git commit failed; `6` = quick pre-check failed (quota not charged); `7` = host outbox reply timeout.
+- `gpu-run`: command exit code, or `124` (timeout / lease wait), `125` (daemon error), `126` (output path outside `<task_dir>`), `127` (docker start failed or stray `--` before command), `137` (`SIGKILL` / OOM).
+- Leave **at least 5 minutes** before the round cap to verify `submit/` is clean and update `../state/`.
 
 ## Profiling with NCU, IKET, and Nsight Systems
-Always profile representative wide and narrow workloads **before** rewriting a kernel, and consult
-your installed `KernelWiki`, `ncu-report-skill`, and `iket-profiling` skills:
+Always profile representative **widest and narrowest** workloads **before** writing or rewriting a
+kernel, and actively consult your installed `KernelWiki`, `ncu-report-skill`, and `iket-profiling` skills:
 
-1. **Nsight Compute (`ncu`) — kernel-level roofline, stalls, occupancy, registers, TMEM/SMEM**:
-   ```bash
-   hiker gpu-run -o "$PWD/../state/logs/ncu.log" --timeout 1800 \\
-     ncu --set full --target-processes all -o "$PWD/../state/profiles/kernel" \\
-     python3 "$PWD/../state/tools/profile_target.py"
-   ```
-   Summarize key metrics (SOL Compute/Memory %, achieved occupancy, warp stall reasons, register spills,
-   L2 hit rate) into `../state/profiles/ncu_summary.md` and delete raw multi-GB `.ncu-rep` blobs once read.
-2. **IKET (`run-iket`) — fine-grained warp/instruction stall breakdown** (when available in your eval image):
-   ```bash
-   hiker gpu-run -o "$PWD/../state/logs/iket.log" --timeout 1800 \\
-     run-iket --out "$PWD/../state/profiles/iket" -- python3 "$PWD/../state/tools/profile_target.py"
-   ```
-3. **Nsight Systems (`nsys`) — end-to-end CUDA-graph timeline, launch gaps, and collective overlap**:
-   ```bash
-   hiker gpu-run -o "$PWD/../state/logs/nsys.log" --timeout 1800 \\
-     nsys profile --trace=cuda,nvtx -o "$PWD/../state/profiles/timeline" \\
-     python3 "$PWD/../state/tools/profile_target.py"
-   ```
+```bash
+mkdir -p ../state/profiles
 
-## Workspace Hygiene & Network
+# 1. Nsight Compute (ncu) — single-kernel roofline, stalls, occupancy, registers, TMEM/SMEM
+hiker gpu-run -o "$PWD/../state/profiles/ncu_001.log" --timeout 1800 \\
+  ncu --set full --kernel-name regex:<your_kernel> \\
+  --launch-skip 10 --launch-count 1 -o "$PWD/../state/profiles/ncu_run_001" \\
+  python3 "$PWD/../state/tools/run_once.py"
+
+# 2. CuTe-DSL IKET (run-iket) — in-kernel warp/pipeline timeline (note `--` belongs to run-iket)
+hiker gpu-run -o "$PWD/../state/profiles/iket_001.log" --timeout 1800 \\
+  run-iket --output-dir "$PWD/../state/profiles/iket_run_001" \\
+  profile --postprocess perfetto -- \\
+  python3 "$PWD/../state/tools/run_once.py"
+
+# 3. Nsight Systems (nsys) — whole-block CUDA-graph timeline, launch gaps, and collective overlap
+hiker gpu-run -o "$PWD/../state/profiles/nsys_001.log" --timeout 1800 \\
+  nsys profile -o "$PWD/../state/profiles/nsys_run_001" \\
+  --trace cuda,nvtx,osrt --cuda-graph-trace node \\
+  python3 "$PWD/../state/tools/run_once.py"
+```
+
+Profiling rules:
+- Use a fresh `../state/profiles/*_run_*` path for every profiling run; never point `run-iket` at `submit/` or an existing directory.
+- Run `ncu`, `run-iket`, and `nsys` in **separate jobs** (they contend for profiling hardware counters).
+- Remove IKET instrumentation before timing speed with `hiker selftest` / `hiker submit`.
+- **Disk hygiene**: summarize findings into `../state/profiles/<name>.md` and `../state/attempts/`, then delete multi-GB raw `.ncu-rep` / `iket/` / `.nsys-rep` blobs once read.
+
+## Cross-Round Attempts Log & Workspace Hygiene
+Record every decided optimization attempt in `../state/attempts/topics/<topic>.md` and add one
+index row to `../state/attempts/SKILL.md`:
+```markdown
+### A<nn> · <UTC date-time> — <agent> — <short title>
+- idea / hypothesis: target bottleneck and profile path under ../state/profiles/
+- change: files modified and commit sha
+- measurement: local A/B on >= 6 points vs best (median per point, delta %), selftest/ticket geomean
+- verdict: kept (> keep_threshold) | tie | slower | incorrect (which check/workload) | abandoned
+- lesson: what this rules in or out for the next attempt
+```
 - Keep `submit/` strictly limited to deliverable kernel sources (`kernel.py`, helpers, and `solution.json`).
   Put profiling outputs in `../state/profiles/` and diagnostic/A-B scripts in `../state/tools/`.
-- Evaluation runs offline with no outbound network access; all dependencies must be pre-installed in the eval image.
+- Evaluation runs offline (`--network none`); all dependencies must be pre-installed in the eval image.
 """
 
 GENERIC_DEVICE_DOC = """# Device, Runtime, and Profiling Handbook (`DEVICE.md`)
 
 ## Environment & Mounts
 - Describe your target hardware architecture (e.g. GPU model, SM/CU count, HBM bandwidth, SRAM/TMEM limits).
-- Describe your container/runtime stack and read-only checkpoint/capture mounts (never copy weights).
+- Describe your container/runtime stack, read-only checkpoint mount (load target layers on demand; never copy weights), and lightweight `bench_assets/` directory.
 
 ## GPU Execution
 - Describe how to lease exclusive devices, run the frozen evaluator, and submit candidates.
 
 ## Profiling
-- Document your site's `ncu` / `nsys` / vendor profiler commands and output cleanup rules.
+- Document your site's `ncu` / `nsys` / vendor profiler commands (including kernel filtering and CUDA-graph node tracing) and output cleanup rules.
 - Always profile representative wide and narrow workloads before writing kernel changes.
 
 ## Network
@@ -105,11 +139,14 @@ GENERIC_DEVICE_DOC = """# Device, Runtime, and Profiling Handbook (`DEVICE.md`)
 DEFAULT_ADDITIONAL_DOC = """# Additional Tuning Guidance (`ADDITIONAL.md`)
 
 > Optional site/user tuning hints merged into every cell's `ADDITIONAL.md` alongside task-level
-> profiling focus, attempt topics, and dynamic controller feedback (such as mandatory `layer` seed
-> inheritance and stage review guidance). Edit freely between rounds without invalidating the
-> frozen `TASK.md` contract.
+> profiling focus, attempt topics, and dynamic controller feedback (such as mounted upstream block
+> results for `layer` and stage review guidance). Edit freely between rounds without invalidating
+> the frozen `TASK.md` contract.
 
-## Tuning Strategy Hints
+## Implementation Mode & Tuning Strategy
+- **Implementation mode**: Choose either **incremental** (optimize/fuse incrementally from the
+  engine baseline) or **deep rewrite** (replace library calls with custom fused kernels in CuTe-DSL /
+  CUDA / Triton; forbid calling the stock baseline library in-place).
 - Start by reading `TASK.md`, `DEVICE.md`, and `ADDITIONAL.md` completely.
 - Profile baseline kernels first to separate memory-bound, compute-bound, and launch-overhead bottlenecks.
 - Prioritize high-ROI cross-operator fusions and layout-preserving kernel rewrites over micro-tweaks.
@@ -347,6 +384,7 @@ def _default_staged_campaign(dest: Path, skills_root: Path, optimizer_kind: str 
                     "--secrets", str((dest / "hiker" / "secrets.env").resolve()),
                     "--skills-manifest", "{root}/hiker-run/e2e/.e2etool-skills/manifest.json",
                     "--seeds-manifest", "{seeds_manifest}",
+                    "--bench-assets", "{bench_assets}",
                 ],
                 "env": {
                     "PYTHONPATH": str((REPO_ROOT / "harness").resolve()),

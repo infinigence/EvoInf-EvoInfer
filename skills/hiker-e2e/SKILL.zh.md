@@ -35,10 +35,11 @@ description: 开源适配器指南：将 EvoKernel（https://github.com/infinige
 
 | 文件 | 作用 |
 |---|---|
-| `definition.json` | 任务元数据：`name`、`axes`、与引擎一致的 `inputs`/`outputs` dtype 与布局、多卡任务声明 `"gpus": N`，以及指向 `TASK.md` 的说明。 |
-| `reference.py` | `run(...)` 在单 rank（或整层全 rank 组）上执行推理引擎的**真实量化计算路径**，同时充当计时基线与正确性基准。严禁用慢速反量化 Python 循环替代。 |
-| `workload.jsonl` | 每行一条 workload（`uuid`、`axes`、`inputs`、`tolerance: {}` 及覆盖 >= 3 个不同层的实录 `e2e` 数据）。 |
-| `eval.py` | 自包含打包评测器（打包后禁止手改）。 |
+| `definition.json` | 极简任务元数据：`name`、指向 `TASK.md` 的 `description`，多卡任务另加 `"gpus": N`。 |
+| `reference.py` | 顶层 `def run(...)` 起跑线代码（可执行引擎真实量化路径，或在 `eval.py` 从只读 `bench_assets/baselines/` 私有加载裁判时作为干净接口骨架）。严禁用慢速反量化 Python 循环充当计时参考。 |
+| `workload.jsonl` | 每行一条 workload（`uuid`、`axes` 及覆盖 >= 3 个不同层的实录 `e2e` 数据；**前 4–6 行排为最具代表性的 `--quick` 子集**）。 |
+| `timings.csv` | 预填 `workload,baseline_ms,sol_ms`（来自 `r0.capture` 的 2 轮基线标定）；填全后无需 `baseline.py`，启动器会自动置 `seed_eval: false` 跳过 `prepare_baseline()`，使单卡任务可零补丁运行于原版 EvoKernel。 |
+| `eval.py` | 自包含打包评测器（打包后禁止手改；支持 `--profile-smoke` 抓参考内核、`chain_repeats` 多层交错重复与前置单流 AST 反作弊扫描）。 |
 
 ### 任务模块强制规则
 1. **按推理引擎与版本适配/重写录制钩子**：严禁默认 `<model>` 中既有的录制脚本可直接兼容当前推理引擎或版本。起服采集前必须核对当前运行环境的模块 `forward()` 签名、Batch 元数据字段、残差/层间 seam 结构与 KV 池接口；若引擎或版本不同导致参数不一致，必须由 capture agent 重新改写录制钩子（使用 `*args, **kwargs` 透传、`getattr` 回退，并在保存回调加 `try/except` 防崩保护）。
