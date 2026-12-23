@@ -195,7 +195,7 @@ class QbNormGemm(gemm_cute.SkinnyGemm):
             t = bidx + j * G
             if t < rows:
                 loc = mLoc[t]
-                if loc % 8 == 0 and loc != 0:
+                if loc >= 0 and loc % 8 == 0:
                     prow = mPool.iterator + (loc // 8) * 576
                     _st(rk8[None, j], prow + tid * 4, 4, 32)
                     if tid < 16:
