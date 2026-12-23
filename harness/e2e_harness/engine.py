@@ -975,11 +975,14 @@ class Controller:
             )
             winner = self._best_passing_job(prev_passes, rows)
             sources.append(winner or prev_base)
+        pass_groups_by_winner = {}
         if job["stage"] == "layer" and job.get("block_pass_groups"):
             for pass_ids in job["block_pass_groups"].values():
                 winner = self._best_passing_job(pass_ids, rows)
                 if winner and winner not in sources:
                     sources.append(winner)
+                if winner:
+                    pass_groups_by_winner[winner] = list(pass_ids)
         elif job["stage"] in ("layer", "route"):
             # The layer starts from the operator blocks; a route from what it runs after.
             for d in job["soft"]:
@@ -993,19 +996,67 @@ class Controller:
                 continue
             result = read_json(row["result_path"])
             best = result.get("best") or {}
-            seeds.append(
-                {
-                    "name": source.split(".", 2)[2].replace(".", "-"),
-                    "source": source,
-                    "submission_id": best.get("submission_id")
-                    or next(
-                        (j.get("submission_id") for j in result.get("judges", []) + result.get("evaluations", [])),
-                        "unknown",
-                    ),
-                    "all_geomean": best.get("all_geomean", "unknown"),
-                    "kernel_exports": result["kernel_exports"],
-                }
+            sub_id = best.get("submission_id") or next(
+                (j.get("submission_id") for j in result.get("judges", []) + result.get("evaluations", [])),
+                "unknown",
             )
+            # Aggregate all passing candidate exports (top-K from this job + any other passing
+            # passes of the same block) so layer cells can inspect and pick the best compatible kernels.
+            candidates = []
+            seen_subs = set()
+            for cand in result.get("candidate_exports") or []:
+                cid = str(cand.get("submission_id") or "")
+                if cid and cid in seen_subs:
+                    continue
+                if cid:
+                    seen_subs.add(cid)
+                candidates.append(cand)
+            for peer_id in pass_groups_by_winner.get(source, []):
+                if peer_id == source:
+                    continue
+                peer_row = rows.get(peer_id, {})
+                if peer_row.get("state") != "passed":
+                    continue
+                try:
+                    peer_res = read_json(peer_row["result_path"])
+                except Exception:
+                    continue
+                peer_cands = peer_res.get("candidate_exports") or [
+                    {
+                        "rank": len(candidates) + 1,
+                        "submission_id": (peer_res.get("best") or {}).get("submission_id", peer_id),
+                        "all_geomean": (peer_res.get("best") or {}).get("all_geomean", "unknown"),
+                        "score_mean": (peer_res.get("best") or {}).get("score_mean"),
+                        "msg": f"from {peer_id}",
+                        "exports": peer_res.get("kernel_exports") or [],
+                    }
+                ]
+                for cand in peer_cands:
+                    cid = str(cand.get("submission_id") or "")
+                    if cid and cid in seen_subs:
+                        continue
+                    if cid:
+                        seen_subs.add(cid)
+                    candidates.append(cand)
+
+            def _cand_score(c):
+                v = c.get("all_geomean")
+                return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else -1.0
+
+            if candidates:
+                candidates.sort(key=_cand_score, reverse=True)
+                candidates = [{**c, "rank": i} for i, c in enumerate(candidates, start=1)]
+
+            entry = {
+                "name": source.split(".", 2)[2].replace(".", "-"),
+                "source": source,
+                "submission_id": sub_id,
+                "all_geomean": best.get("all_geomean", "unknown"),
+                "kernel_exports": result["kernel_exports"],
+            }
+            if candidates:
+                entry["candidate_exports"] = candidates
+            seeds.append(entry)
         return seeds
 
     def gpu_need(self, job):

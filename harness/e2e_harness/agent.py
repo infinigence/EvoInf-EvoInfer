@@ -171,21 +171,20 @@ failing stage admission after hours of GPU work.
 Return task_contracts for every supported capability, including all layer variants.""",
     "route": "Tune ONLY the composite route request.route_id's forward-pass compute as the layout declares it (config.parallel[].routes): its instructions follow. Keep its round/state semantics, serving metadata preparation (out of scope), and communication groups. All in-cell microbenchmarks, diagnostics, and correctness checks MUST use real captured multi-layer (>2 distinct layers, >=3 layers) inputs/outputs (permuting/concatenating real captures allowed; NEVER synthetic random tensors).",
     "block": "Tune ONLY request.block_id's forward-pass compute on rank 0's shard; the collectives around it and all serving/layer metadata preparation stay the framework's (metadata/bookkeeping is out of scope). Interface, workloads, scoring and seeds are in the frozen task's TASK.md. All in-cell microbenchmarks, diagnostics, and correctness checks MUST use real captured multi-layer (>2 distinct layers, >=3 layers) inputs/outputs (permuting/concatenating real captures allowed; NEVER synthetic random tensors).",
-    "layer": """MANDATORY BLOCK-SEED INHERITANCE & FORWARD-COMPUTE-ONLY SCOPE:
-- You MUST start by inheriting and composing EVERY passing upstream `block.*` winner listed in
-  `request.seeds` (staged in `repo/e2etool-seeds/` and indexed in `seeds_manifest.json` /
-  `SEEDS.md`). NEVER discard winning block kernels by starting from unoptimized `reference.py`
-  and tuning only minor glue ops.
+    "layer": """UPSTREAM BLOCK RESULTS & FORWARD-COMPUTE-ONLY SCOPE:
+- All passing upstream `block.*` results (best + ranked passing candidates) are mounted read-only
+  under `repo/e2etool-seeds/` (indexed in `SEEDS.md`, `seeds_manifest.json`, and `ADDITIONAL.md`).
+  Inspect them, select and compose the fastest compatible block kernels as your starting point
+  (never throw away verified block wins by starting blindly from unoptimized `reference.py`), and
+  build cross-block / collective fusion on top.
 - Tune ONLY forward-pass compute and collectives inside the decoder layer (attention, MoE/FFN,
   norms, residuals, activations, quantization, DP/TP/EP collectives, scratch aliasing, streams,
   and producer/consumer ordering). Cross-layer host/serving metadata preparation, page-table
   bookkeeping, and planner setup are OUT OF SCOPE for operator/layer tuning — do NOT move or
   rewrite serving-framework metadata/bookkeeping outside the forward compute boundary.
-- Record `inherited_seeds=[{name,source,submission_id,status:'inherited'|'superseded'|'rejected',reason?}]`
-  in your result (or copy the pre-staged `inherited_seeds.template.json` to `inherited_seeds.json`
-  in the cell — NEVER hand-type `submission_id` hashes!) accounting for EVERY passing block seed
-  in `request.seeds` (`status='superseded'` or `'rejected'` requires a concrete non-empty `reason`
-  explaining why a superior fused kernel replaced it or why verified incompatibility caused revert).
+- If `gates.require_layer_seed_inheritance=true` is explicitly enabled, also record
+  `inherited_seeds=[{name,source,submission_id,status:'inherited'|'superseded'|'rejected',reason?}]`
+  (copy from `inherited_seeds.template.json` — never hand-type `submission_id` hashes).
 - All in-cell microbenchmarks, diagnostics, and correctness checks MUST use real captured multi-layer
   (>2 distinct layers, >=3 layers) inputs/outputs (permuting/concatenating real captures allowed;
   NEVER synthetic random tensors).""",
@@ -348,8 +347,8 @@ precision_contract,workload_ids:[str],coverage_case_ids:[every matrix case id]}]
 Optional archetype_coverage=[str] covering every declared parallel.layer_archetypes id.""",
     "block": "{tuning_contract}",
     "layer": """{tuning_contract}
-When request.seeds contains passing upstream block.* winners and gates.require_layer_seed_inheritance
-is true (default), also return inherited_seeds=[{name,source,submission_id,status:'inherited'|'superseded'|'rejected',reason?}]
+When request.seeds contains passing upstream block.* results and gates.require_layer_seed_inheritance
+is explicitly set to true, also return inherited_seeds=[{name,source,submission_id,status:'inherited'|'superseded'|'rejected',reason?}]
 covering EVERY passing block seed verbatim (copy from inherited_seeds.template.json; status='superseded' or 'rejected' requires a non-empty reason).""",
     "route": "{tuning_contract}",
     "integrate": """integrate: correctness_passed=true,candidate_commit=<git HEAD>,routes=[{name,submission_id,
@@ -476,9 +475,15 @@ def layer_variant_instructions(request):
         and (".block." in str(s.get("source") or "") or str(s.get("name") or "").startswith("block-"))
     ]
     if block_seeds:
-        lines = [
+        req_receipt = bool(
+            (request.get("config", {}).get("gates") or {}).get("require_layer_seed_inheritance", False)
+        )
+        header = (
             "\nMANDATORY UPSTREAM BLOCK SEEDS TO INHERIT (do NOT drop any passing block winner):"
-        ]
+            if req_receipt
+            else "\nUPSTREAM BLOCK RESULTS (SELECT & COMPOSE BEST — mounted read-only under e2etool-seeds/):"
+        )
+        lines = [header]
         for s in block_seeds:
             lines.append(
                 f"  - {s['name']} (source={s['source']}, submission_id={s['submission_id']}, "

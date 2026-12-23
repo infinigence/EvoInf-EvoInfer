@@ -275,11 +275,12 @@ def required_block_seeds(request):
 
 
 def validate_layer_seed_inheritance(result, request):
-    """Enforce mandatory inheritance of every passing upstream block.* seed in layer stages."""
+    """Optionally enforce an explicit inherited_seeds.json receipt when opted in via
+    ``gates.require_layer_seed_inheritance=true``."""
     if request.get("stage") != "layer":
         return
     gates = (request.get("config") or {}).get("gates") or {}
-    if not gates.get("require_layer_seed_inheritance", True):
+    if not gates.get("require_layer_seed_inheritance", False):
         return
     block_seeds = required_block_seeds(request)
     if not block_seeds:

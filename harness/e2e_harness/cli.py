@@ -480,7 +480,7 @@ def main(argv=None):
             "auto_full": cfg["budget"]["auto_full"],
             "correctness_mode": cfg["gates"]["correctness_mode"],
             "contract_mode": cfg["gates"].get("contract_mode", "strict"),
-            "require_layer_seed_inheritance": cfg["gates"].get("require_layer_seed_inheritance", True),
+            "require_layer_seed_inheritance": cfg["gates"].get("require_layer_seed_inheritance", False),
             "finish_on": (cfg.get("cell", {}).get("driver") or {}).get("finish_on"),
         }, ensure_ascii=False, indent=2))
         return 0

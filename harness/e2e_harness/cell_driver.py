@@ -28,6 +28,8 @@ DRIVER_DEFAULTS = {
     "probe_every_s": 900,
     "setup_seconds": 3600,
     "idle_exit_s": 300,
+    "fast_crash_s": 300,
+    "max_fast_crashes": 3,
     "finish_on": "deadline",
     "seeds_dir": SEEDS_DIR,
     "decision_file": "notes/stop_decision.json",
@@ -207,11 +209,19 @@ def _normalize_driver(driver, root, result_kinds):
         )
     _validate_hours_limit(driver.get("min_hours"), "min_hours", hours, allow_zero=True)
     _validate_hours_limit(driver.get("max_hours"), "max_hours", hours, allow_none=True, floor_hours=hours)
-    for num_key, strict in (("extend_step_hours", True), ("plateau_minutes", False), ("momentum_minutes", False)):
+    for num_key, strict in (
+        ("extend_step_hours", True),
+        ("plateau_minutes", False),
+        ("momentum_minutes", False),
+        ("fast_crash_s", False),
+    ):
         val = driver.get(num_key)
         kind = "positive" if strict else "non-negative"
         if isinstance(val, bool) or not isinstance(val, (int, float)) or (val <= 0 if strict else val < 0):
             raise ValueError(f"cell.driver.{num_key} must be a {kind} number")
+    mfc = driver.get("max_fast_crashes")
+    if isinstance(mfc, bool) or not isinstance(mfc, int) or mfc < 0:
+        raise ValueError("cell.driver.max_fast_crashes must be a non-negative integer")
     if not _argv(driver.get("launch")):
         raise ValueError("cell.driver.launch must be the argv that runs the cell")
     for key in ("prepare", "fixlock_argv", "validate_argv"):

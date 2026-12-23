@@ -269,13 +269,15 @@ def write_cell_flow(
         for tid, desc in topics
     )
 
-    # Check if this is a layer stage with mandatory upstream block seeds.
-    mandatory_layer_seeds = []
+    # Check if this is a layer stage with upstream block results (and optional receipt requirement).
+    layer_block_seeds = []
+    require_inherit_receipt = False
     if seeds_manifest and Path(seeds_manifest).is_file():
         try:
             sm = json.loads(Path(seeds_manifest).read_text(encoding="utf-8"))
-            if sm.get("stage") == "layer" and sm.get("require_layer_seed_inheritance", True):
-                mandatory_layer_seeds = [e for e in (sm.get("entries") or []) if e.get("is_block_seed")]
+            if sm.get("stage") == "layer":
+                layer_block_seeds = [e for e in (sm.get("entries") or []) if e.get("is_block_seed")]
+                require_inherit_receipt = bool(sm.get("require_layer_seed_inheritance", False))
         except (OSError, ValueError):
             pass
 
@@ -299,19 +301,29 @@ def write_cell_flow(
     )
 
     layer_seed_block = ""
-    if mandatory_layer_seeds:
-        seed_bullets = "\n".join(
-            f"- `{e['name']}` — source=`{e['source']}`, submission_id=`{e['submission_id']}`, "
-            f"all_geomean={e.get('all_geomean', 'unknown')} (`~/.claude/e2etool-seeds/{e['name']}/`)"
-            for e in mandatory_layer_seeds
+    if layer_block_seeds:
+        seed_lines = []
+        for e in layer_block_seeds:
+            cands = e.get("candidates") or []
+            cand_note = f", {len(cands)} passing candidate(s) under `candidates/`" if cands else ""
+            seed_lines.append(
+                f"- `{e['name']}` — source=`{e['source']}`, best submission_id=`{e['submission_id']}`, "
+                f"all_geomean={e.get('all_geomean', 'unknown')}{cand_note} (`~/.claude/e2etool-seeds/{e['name']}/`)"
+            )
+        seed_bullets = "\n".join(seed_lines)
+        receipt_note = (
+            "\nCopy `~/.claude/e2etool-seeds/inherited_seeds.template.json` to `{{SUBMIT_DIR}}/inherited_seeds.json` "
+            "(NEVER hand-type `submission_id` hashes!) and keep it committed in your submission before `hiker submit`.\n"
+            if require_inherit_receipt
+            else "\nSelect and compose the best-performing compatible block kernels as your starting point, "
+            "then add cross-block and collective optimizations on top (see `ADDITIONAL.md` and `~/.claude/e2etool-seeds/SEEDS.md`).\n"
         )
         layer_seed_block = (
-            "\n## Mandatory Upstream Block Seeds (Layer Stage)\n\n"
-            "You **MUST** inherit and compose every passing upstream `block.*` winner staged under "
-            "`~/.claude/e2etool-seeds/` (read `SEEDS.md` and `inherited_seeds.template.json`):\n"
-            f"{seed_bullets}\n\n"
-            "Copy `~/.claude/e2etool-seeds/inherited_seeds.template.json` to `{{SUBMIT_DIR}}/inherited_seeds.json` "
-            "(NEVER hand-type `submission_id` hashes!) and keep it committed in your submission before `hiker submit`.\n"
+            "\n## Upstream Block Results (Layer Starting Point)\n\n"
+            "All passing upstream `block.*` results are mounted read-only under `~/.claude/e2etool-seeds/` "
+            "(full index in `~/.claude/e2etool-seeds/SEEDS.md` and `ADDITIONAL.md`):\n"
+            f"{seed_bullets}\n"
+            f"{receipt_note}"
         )
 
     round_md = f"""You are an autonomous GPU kernel optimization agent named **{{{{AGENT_NAME}}}}** optimizing **`{task_id}`**. This is round **{{{{ROUND}}}}**.
@@ -320,7 +332,7 @@ def write_cell_flow(
 
 {chr(10).join(read_first_lines)}
 
-Your working directory is `{{{{SUBMIT_DIR}}}}`. Keep deliverables (`kernel.py`, helper `.py` modules, `solution.json`{', `inherited_seeds.json`' if mandatory_layer_seeds else ''}) clean inside `{{{{SUBMIT_DIR}}}}`.
+Your working directory is `{{{{SUBMIT_DIR}}}}`. Keep deliverables (`kernel.py`, helper `.py` modules, `solution.json`{', `inherited_seeds.json`' if (layer_block_seeds and require_inherit_receipt) else ''}) clean inside `{{{{SUBMIT_DIR}}}}`.
 {layer_seed_block}
 ## EvoKernel GPU & Profiling Workflow
 
@@ -453,7 +465,8 @@ class RalphLoop(Flow):
         "flow_dir": str(flow_root),
         "docs": {label: path_str for label, path_str, _ in doc_entries},
         "topics": [t[0] for t in topics],
-        "mandatory_layer_seeds": [e["name"] for e in mandatory_layer_seeds],
+        "layer_block_seeds": [e["name"] for e in layer_block_seeds],
+        "require_layer_seed_inheritance": require_inherit_receipt,
     }
 
 
@@ -491,6 +504,7 @@ def stage_seeds(manifest_path, home):
         if src_dir.is_dir():
             shutil.copytree(src_dir, dst_dir, symlinks=False)
     if manifest.get("stage") == "layer" and block_entries:
+        require_receipt = bool(manifest.get("require_layer_seed_inheritance", False))
         template_payload = [
             {
                 "name": e["name"],
@@ -500,40 +514,57 @@ def stage_seeds(manifest_path, home):
             }
             for e in block_entries
         ]
-        (dest_root / "inherited_seeds.template.json").write_text(
-            json.dumps(template_payload, indent=2) + "\n"
-        )
+        if require_receipt:
+            (dest_root / "inherited_seeds.template.json").write_text(
+                json.dumps(template_payload, indent=2) + "\n"
+            )
         skill_dir = Path(home) / "claude" / "skills" / "e2etool-layer-seeds"
         skill_dir.mkdir(parents=True, exist_ok=True)
         lines = [
             "---",
             "name: e2etool-layer-seeds",
-            "description: Mandatory upstream block-kernel inheritance and forward-compute-only scope for layer tuning.",
+            "description: Upstream block results staged for layer tuning and forward-compute-only scope.",
             "---",
             "",
-            "# Mandatory Upstream Block Seeds (Layer Stage)",
+            "# Upstream Block Results (Layer Stage)",
             "",
-            "Staged read-only under `~/.claude/e2etool-seeds/` (index: `SEEDS.md`, `seeds_manifest.json`, `inherited_seeds.template.json`).",
+            "All passing upstream block results are staged read-only under `~/.claude/e2etool-seeds/` "
+            "(index: `SEEDS.md`, `seeds_manifest.json`).",
             "",
-            "## 1. Mandatory Block-Kernel Inheritance",
-            "You **MUST** start from and compose EVERY passing upstream `block.*` winner below into the layer kernel.",
-            "**NEVER** discard winning block kernels by restarting from unoptimized `reference.py`:",
+            "## 1. Select & Compose Best Upstream Block Kernels",
+            (
+                "You **MUST** start from and compose EVERY passing upstream `block.*` winner below into the layer kernel."
+                if require_receipt
+                else "Inspect all mounted upstream `block.*` results (best + ranked passing `candidates/`) below and "
+                "select/compose the fastest compatible block kernels as your layer starting point."
+            ),
+            "**NEVER** throw away verified block wins by starting blindly from unoptimized `reference.py`:",
             "",
         ]
         for entry in block_entries:
             lines.append(
                 f"- `~/.claude/e2etool-seeds/{entry['name']}/` — "
-                f"source=`{entry['source']}`, submission_id=`{entry['submission_id']}`, "
+                f"source=`{entry['source']}`, best submission_id=`{entry['submission_id']}`, "
                 f"all_geomean={entry.get('all_geomean', 'unknown')}"
+            )
+            for sc in entry.get("candidates") or []:
+                lines.append(
+                    f"  - candidate rank #{sc['rank']}: `~/.claude/e2etool-seeds/{sc['rel_dir']}/` "
+                    f"(geomean={sc['all_geomean']}, id=`{sc['submission_id']}`)"
+                )
+        if require_receipt:
+            lines.extend(
+                [
+                    "",
+                    "Copy `~/.claude/e2etool-seeds/inherited_seeds.template.json` to `inherited_seeds.json` in your submission root (do **NOT** hand-type `submission_id` hashes!) and update `status`/`reason` as needed:",
+                    "```json",
+                    json.dumps(template_payload, indent=2),
+                    "```",
+                    'Allowed `status` values: `"inherited"`, `"superseded"` (replaced by a superior fused kernel), or `"rejected"` (tried in the layer and reverted due to verified incompatibility/regression). Both `"superseded"` and `"rejected"` require a concrete non-empty `"reason"`.',
+                ]
             )
         lines.extend(
             [
-                "",
-                "Copy `~/.claude/e2etool-seeds/inherited_seeds.template.json` to `inherited_seeds.json` in your submission root (do **NOT** hand-type `submission_id` hashes!) and update `status`/`reason` as needed:",
-                "```json",
-                json.dumps(template_payload, indent=2),
-                "```",
-                'Allowed `status` values: `"inherited"`, `"superseded"` (replaced by a superior fused kernel), or `"rejected"` (tried in the layer and reverted due to verified incompatibility/regression). Both `"superseded"` and `"rejected"` require a concrete non-empty `"reason"`.',
                 "",
                 "## 2. Forward-Compute-Only Scope",
                 "- Optimize **ONLY** forward-pass compute and in-layer collectives (attention, MoE/FFN, norms, activations, quantization, residuals, TP/EP/DP collectives).",
