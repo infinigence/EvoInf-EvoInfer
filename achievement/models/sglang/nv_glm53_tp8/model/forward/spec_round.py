@@ -483,8 +483,9 @@ class RoundGraph:
         if not s.is_all_greedy and s.sampling_seed is not None:
             return 'seeded sampling'
         if (s.acc_additive_penalties is not None or s.acc_scaling_penalties is not None or s.logit_bias is not None
+                or getattr(s, 'need_min_p_sampling', False) or getattr(batch, 'has_custom_logit_processor', False)
                 or batch.has_grammar or batch.return_logprob or getattr(batch, 'return_hidden_states', False)):
-            return 'penalty / grammar / logprob / hidden'
+            return 'penalty / min_p / custom_logit_processor / grammar / logprob / hidden'
         if SIMULATE_ACC_LEN > 0 and self.simulate is None:
             return 'simulated accept (method / token mode not served)'
         if route.too_long(batch):
