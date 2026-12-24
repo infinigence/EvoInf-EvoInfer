@@ -161,6 +161,8 @@ exec my-coding-agent --model "${MODEL}" -p "$(cat "${PROMPT_FILE}")" < /dev/null
 | `budget.serving_opt_enabled` | **`false`** | Framework/host-level tuning (`serving_opt`) is **disabled by default**. Set `true` explicitly to opt in. |
 | `budget.reprofile_between_rounds` | `false` | Re-profile full-step host vs device duty cycle between rounds. |
 | `budget.parallel_tracks` | `false` | Run `serving_opt` in parallel with `kernel_layer` and merge in `compose` (requires `serving_opt_enabled: true`). |
+| `budget.block_fast_track_e2e` | `false` | When `true` and passing blocks achieve Amdahl expected E2E speedup >= `block_fast_track_min_e2e_speedup`, run an incremental `integrate.blocks -> round.blocks -> e2e.blocks` branch to lock in a checkpoint before `layer` finishes. |
+| `budget.block_fast_track_min_e2e_speedup` | `1.03` | Minimum Amdahl expected E2E speedup required to trigger the strong-block fast-track E2E branch. |
 | `selection.min_e2e_share` | `0.05` | Minimum baseline share required for a rank-local block to get its own tuning cell. |
 | `selection.max_blocks` | `4` | Maximum rank-local blocks tuned per round before composing into `layer`. |
 
@@ -173,15 +175,20 @@ exec my-coding-agent --model "${MODEL}" -p "$(cat "${PROMPT_FILE}")" < /dev/null
 | `gates.max_peak_memory_gb` | `null` | Optional peak device memory ceiling (GiB). |
 | `gates.correctness_mode` | `"strict"` | `"strict"` (numeric + semantic checks) or `"semantic"` (end-to-end semantic quality gate). |
 | `gates.contract_mode` | `"strict"` | `"strict"` (full intermediate schema enforcement; `autonomous` defaults to `"flexible"`). Negative controls are enforced in **both** modes. |
-| `gates.require_layer_seed_inheritance` | **`true`** | Requires every `layer` stage to inherit all passing upstream `block.*` winners from `request.seeds` and record `inherited_seeds` provenance (`"inherited"`, `"superseded"`, or `"rejected"` — the latter two with non-empty `reason`). |
+| `gates.require_layer_seed_inheritance` | **`false`** | By default, `layer` mounts all passing upstream `block.*` results (best + top-K `candidates/`) and receives fixed starting-point guidance in `ADDITIONAL.md` / `round.md` without requiring `inherited_seeds.json` paperwork. Set `true` to opt into the strict JSON receipt gate. |
+| `gates.baseline_parity_bounds` | `[0.5, 2.0]` | Allowed `[low, high]` ratio between offline `baseline_table` median latency and `serving_profile_ms` (catches silent fallback or extra per-call overhead during `capture`). |
+| `gates.forbidden_reference_kernels` | `[]` | Regex patterns forbidden in `smoke.top_kernels` (captured via `eval.py --profile-smoke`) to block silent reference fallbacks. |
+| `gates.min_block_e2e_gain` | `0.0` | Advisory Amdahl expected E2E speedup threshold recorded in `report.json -> block_amdahl` (`0.0` disables warning flag). |
 
 ### H. Skills & Cell Policy (`skills`, `cell`)
 
 | Field | Description |
 |---|---|
-| `skills.cell` | Methodology skills frozen and mounted read-only into tuning cells (`block`, `layer`, `route`). |
+| `skills.cell` | Methodology skills frozen and mounted read-only into tuning cells (`block`, `layer`, `route`). Verified non-empty before launch (catches uninitialized git submodules). |
 | `skills.task_build` | Stage methodology skills grouped by role: `task`, `precision`, `workload`, `dump`. |
-| `cell.agents_template` | Path to your site's `AGENTS.md.in` template (validated against allowed `{{slot}}` placeholders by `run.py check`). |
+| `cell.device_doc` | Path (or `{block, layer, route, default}` map) to your static `DEVICE.md` hardware, GPU execution (`hiker gpu-run`), and `ncu`/`run-iket`/`nsys` profiling handbook. Pinned in `identity.json` (`files_sha256`) and validated for `cell.preflight.required_device_sections` (`["Environment", "GPU", "Profiling"]`). |
+| `cell.additional_doc` | Optional static user hints path (or map keyed by `default`, stage, or `block:<id>`) merged into each cell's `ADDITIONAL.md` alongside task-level `profile_focus`/`attempt_topics` and controller dynamic blocks. Intentionally unpinned (and also supports live `<run>/additional_override.md`). |
+| `cell.agents_template` | Legacy path to `AGENTS.md.in` template (still supported for backward compatibility). |
 | `cell.driver` | Optional external cell lifecycle driver (prepare, launch, collector, per-stage hours). See below. |
 
 #### Cell Driver Reference
@@ -193,18 +200,19 @@ When using an external kernel optimizer (such as `hiker` or a `plugin:` backend)
 | `seed` | `{source, ref?}` — Git repo cloned as the cell starting point (empty directory if omitted). |
 | `files` | Files written into the cell before each launch: inline text or `@file.in` renders placeholders; any other `@file` is copied verbatim. |
 | `prepare` / `launch` | One-shot setup command / long-running driver command (restarted with remaining time if it exits early). |
-| `agent_dir` / `visible_root` | Path of `TASK.md`, `AGENTS.md`, and `seeds_dir` relative to the cell, plus optional container mount path used when writing skill indices. |
-| `result` | `{kind: "hiker_ledger", run_dir}` (built-in [EvoKernel](https://github.com/infinigence/EvoInf-EvoKernel)) or `{kind: "command", argv}` writing `{output}` (`evaluations`, `kernel_exports`, `best`). |
-| `hours` | Per-stage wall-clock budget for `block`, `layer`, and `route`. |
-| `finish_on` | `"deadline"` (default: use full budget) or `"result"` (finish once the agent exits and `result` validates). |
-| `done_marker` / `idle_exit_s` | Early-completion marker and fast-exit idle guard (`fast_window_s` / `fast_rounds`). |
+| `agent_dir` / `visible_root` | Path of `TASK.md`, `DEVICE.md`, `ADDITIONAL.md`, and `seeds_dir` relative to the cell, plus optional container mount path used when writing skill indices. |
+| `result` | `{kind: "hiker_ledger", run_dir, max_candidate_exports?}` (built-in [EvoKernel](https://github.com/infinigence/EvoInf-EvoKernel); exports best + top-K passing commits) or `{kind: "command", argv}` writing `{output}` (`evaluations`, `kernel_exports`, `best`). |
+| `hours` / `min_hours` / `max_hours` | Base, minimum, and maximum wall-clock budgets for `block`, `layer`, and `route`. |
+| `finish_on` | `"adaptive"` (default in Hiker scaffold: ledger-driven momentum auto-extension via `momentum_minutes`/`extend_step_hours` and early stop via `plateau_minutes`), `"deadline"`, or `"result"`. |
+| `fast_crash_s` / `max_fast_crashes` | Fast-crash circuit breaker (defaults: `300`s, `3`): aborts repeated rapid non-zero exits and surfaces `run.log` tail directly in `result.json`. |
+| `done_marker` / `idle_exit_s` | Early-completion marker and fast clean-exit idle guard (`fast_window_s` / `fast_rounds`). |
 | `rounds_glob` / `probe_argv` | Optional stall detector: pauses and shifts the deadline when rounds stall and recover. |
 | `driver_pattern` / `agent_cli_pattern` / `prune_glob` / `fixlock_argv` | Orphan cleanup, scratch pruning, and lock recovery hooks. |
 | `contract_fields` / `required_files` / `capture_instructions` | Extra capture contract requirements and instructions passed to `capture`. |
 | `agents` | `{role: model}` mapping rendered into `{agent.<role>}` and recorded as `agent_models` in `result.json`. |
 
-- **Placeholders**: `{task}`, `{stage}`, `{seconds_left}`, `{optimizer}`, `{model}`, `{baseline_model}`, `{python}`, `{gpus}`, `{attempt}`, `{root}`, `{contract.<field>}`, `{var.<name>}`, `{agent.<role>}` (and `{output}` for `result` collectors). Device IDs must come exclusively from `{gpus}` (hardcoding GPUs in `vars` is rejected at load time).
-- **Snapshot integrity**: SHA-256 digests of `@file` templates and `AGENTS.md.in` are recorded in `identity.json` (`files_sha256`). Mid-run edits block `resume` unless registered via `run.py extend <run>` (logged in `migrations.json`).
+- **Placeholders**: `{task}`, `{stage}`, `{seconds_left}`, `{optimizer}`, `{model}`, `{baseline_model}`, `{bench_assets}`, `{python}`, `{gpus}`, `{attempt}`, `{root}`, `{seeds_dir}`, `{seeds_manifest}`, `{contract.<field>}`, `{var.<name>}`, `{agent.<role>}` (and `{output}` for `result` collectors). Device IDs must come exclusively from `{gpus}` (hardcoding GPUs in `vars` is rejected at load time).
+- **Snapshot integrity**: SHA-256 digests of `@file` templates, `cell.device_doc`, and legacy `AGENTS.md.in` are recorded in `identity.json` (`files_sha256`). Mid-run edits block `resume` unless registered via `run.py extend <run>` (logged in `migrations.json`). `cell.additional_doc` and `<run>/additional_override.md` remain editable across rounds.
 
 ---
 

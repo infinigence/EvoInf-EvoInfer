@@ -25,18 +25,20 @@ description: 开源通用的算子与整层调优任务构建及运维指南 —
 
 ## 1. 核心原则
 
-1. **默认完整算子到整层流水线（强制继承块级最优算子）**：先调优高占比的单卡算子块（Attention、MoE、Dense FFN），再**强制将所有已通过的 `block.*` 最优算子继承并组合进包含跨卡通信的整层（`layer`）**（由 `gates.require_layer_seed_inheritance=true` 与 `inherited_seeds.json` 强校验；严禁从原版未优化 `reference.py` 重新起步而丢弃已通过的 block 收益），随后按需执行组合路线（如投机解码 draft）、回接推理框架与端到端 A/B 验收。框架/Host 层调优（`serving_opt`）默认关闭，仅在显式开启时启用。
+1. **粗粒度功能块切分 → 整层流水线（挂载全部块级结果）**：按**通信边界**将模型切分为完整的单卡功能块（例如完整 MoE 块涵盖前投影 + 路由 + 量化 + 路由专家 + 共享专家 + 后投影；完整 Attention 块），而不是把子算子拆碎，以释放跨子算子融合上限。随后将**所有通过的上游 `block.*` 结果**（最优提交与前 K 名候选）只读挂载到整层 `layer` Cell，并在 `ADDITIONAL.md` / `e2etool-seeds/` 中固定引导 `layer` 挑选最优块级内核起步并叠加跨块/通信融合（默认免填 `inherited_seeds.json`，`gates.require_layer_seed_inheritance=false`），最后按需执行组合路线、回接框架与端到端 A/B 验收。框架/Host 层调优（`serving_opt`）默认关闭。
 2. **仅限 `forward()` 计算范围（元数据不在调优范围内）**：算子与整层调优（`block.*`、`layer`、`route`）**仅针对 `forward()` 内部的计算内核与层内集合通信**（Attention、MoE/FFN、Norm、激活、量化、残差与 TP/EP/DP 通信）。推理框架的前向元数据准备、KV/页表规划与跨层 Host 记账**明确不在调优范围内**——只将框架预先准备好的元数据张量作为 `forward()` 只读输入使用。
-3. **Reference 必须忠实于引擎真实路径（严禁制造假加速）**：每个任务的 `reference` 必须复现推理引擎实际的量化计算路径、权重布局与延迟量级。**严禁**把低精度权重反量化后写成慢速 Python 循环，也**严禁**在 `run()` 计时路径中引入原版引擎仅在初始化阶段执行一次的 `workspace.zero_()`、`.contiguous()` 或 `.clone()` 开销——否则单算子会刷出虚假加速，进入整层或端到端后收益归零。冻结前务必将单块 `reference` 与整层参考及 `r0.baseline` 逐项对账。
-4. **权重只读挂载，绝不拷贝**：直接从只读 `<checkpoint>` 挂载读取当前 rank 的权重分片，并调用引擎自身后处理函数完成格式转换；严禁将权重拷贝进 task 或 cell 目录。
-5. **外部冻结 Workload**：录制张量统一存放在只读 `<workloads>` 目录，并锁定 `benchmarks_sha` 与 `evaluator_sha256`。任何评测运行期间禁止修改共享评测脚本。
+3. **Reference 必须忠实于引擎真实路径（严禁制造假加速）**：每个任务的 `reference` 必须复现推理引擎实际的量化计算路径、权重布局与延迟量级。**严禁**把低精度权重反量化后写成慢速 Python 循环，也**严禁**在 `run()` 计时路径中引入原版引擎仅在初始化阶段执行一次的 `workspace.zero_()`、`.contiguous()` 或 `.clone()` 开销。冻结前运行 `eval.py --profile-smoke` 记录 `smoke.json` 中的 `top_kernels`（拦截静默回退内核），并在 `baseline_table.json` 记录 `serving_profile_ms` 以校验离线基线延迟与真实 `r0.baseline` 一致性（`gates.baseline_parity_bounds` 默认 `[0.5, 2.0]`）。
+4. **权重只读按需读取，绝不拷贝**：直接从只读 `<checkpoint>` 挂载按需读取目标 >= 3 个层的权重分片（如通过 `safetensors.safe_open` 与权重索引，仅加载目标层 shard），在 `setup()` 中调用引擎自身后处理函数完成格式转换；严禁将权重拷贝进任务目录、Cell 目录或资产包。
+5. **轻量规范任务资产包（`bench_assets/`）**：将轻量任务资产（`capture/` 稳态录制张量 + 含 sha256 的 `meta.json`、`baselines/` 只读引擎原版参考源码、可选 `references/` 历史最优种子、`docs/` 文档）统一存放于运行级 `request.bench_assets_dir`，并锁定 `benchmarks_sha` 与 `evaluator_sha256`。任何评测运行期间禁止修改共享评测脚本。
 
 ---
 
 ## 2. 分步构建调优任务
 
-### 第 1 步：明确任务契约
-写清每个 rank 的数学定义、输入输出形状与 dtype、通信边界（单卡 block 不含集合通信，`layer` 负责整层通信）、显存与权重布局限制，以及起始基线种子代码。
+### 第 1 步：明确算子契约与极简 5 文件任务包
+- 写清每个 rank 的数学定义（**精确算子语义公式**、累加精度、激活/Norm 规则）、输入输出张量的**精确 shape、dtype 与量化权重/scale 的 swizzle 布局**（避免 Agent 浪费整轮时间逆向 layout）、通信边界（单卡 block 不含集合通信，`layer` 负责整层通信）、只写输出缓冲预填 `NaN` 规则，以及起跑线模式。
+- 面向 EvoKernel/Hiker 自定义算子时，按极简 5 文件注册任务目录（`definition.json`、`reference.py`、`workload.jsonl`、`timings.csv`、`eval.py`——写全 `timings.csv` 的 `workload,baseline_ms,sol_ms` 后无需 `baseline.py`），并配合轻量的 `request.bench_assets_dir`（`capture/`、`baselines/`、`references/`、`docs/`）。
+- **`workload.jsonl` 前 4–6 行必须排成最具代表性的 `--quick` 开发子集**（覆盖最窄、中等、最宽、padding 及偏斜/长尾 case），因为 EvoKernel 的 `hiker selftest --quick` 与 `hiker submit` 预检固定截取 `workload.jsonl` 靠前的行。
 
 ### 第 2 步：少量稳态种子录制 + 离线真实张量排列组合（单次起服）
 - **按当前推理引擎与版本核查并重写录制钩子（严禁盲目复用旧版脚本）**：`<plugin>` 中已有的录制钩子（capture hook）强依赖其编写时所对应的特定推理引擎及特定版本内部接口（模块 `forward()` 参数签名、Batch 元数据字段名、残差/层间 seam 载体结构、KV 池属性等）。在拉起种子采集服务前，必须先核查目标环境中**实际运行的推理引擎源码**；若切换了引擎版本或更换了推理框架导致参数/接口不一致，**必须由 capture agent 重新编写或适配录制钩子**（优先采用 `*args, **kwargs` 透传、`getattr` 字段回退，并在保存回调外加 `try/except` 隔离，确保录制异常不会打崩推理 worker）。凡是通过上下文变量跟踪当前层号（如 `cap.layer = layer_id`）的包装器，**必须**在 `try ... finally: cap.layer = -1` 中重置层号并在子模块钩子内校验 `layer.layer_id == cap.layer`，同时录制服务强制关闭 overlap schedule，防止未包装的相邻层覆写目标层的录制张量。
@@ -76,10 +78,10 @@ description: 开源通用的算子与整层调优任务构建及运维指南 —
 - 至少运行 2 轮 `reference` 自测（baseline-as-candidate）以测量运行噪声，设定 `keep_threshold >= p90_noise`。
 - **`reference.py` 必须支持双重加载（直接复制作为候选项冒烟）**：EvoKernel `prepare_baseline` 会把 `reference.py` 原样复制到 `submit/kernel.py` 并以不同模块名加载两次（`engine_reference` 与 `candidate_solution`）。严禁仅测 `identity.py` 包装层，也严禁让 `run()` 直接读取仅由 `task.build()` 绑定在 `engine_reference` 上的当前模块全局变量（否则第二份模块内全局变量为空，会在 `prepare_baseline` 报 `KeyError`/`NoneType`）；应把运行状态通过 `case.calls` 参数传入，或通过 `engine_reference` 注册的规范 `sys.modules` 别名读取，并在冒烟时直接拿 `reference.py` 原样副本做 `--solution` 验证。
 
-### 第 5 步：渲染 `TASK.md` 与 `AGENTS.md`（并强制跑 `run.py preflight`）
-- 通过 `run.py render-agents` 从实验模板渲染 `AGENTS.md`，严禁直接复制其他实验的说明文档。
-- 明确写清函数签名、显存与权重布局约束、单流/无状态规则、噪声下界、保留阈值、逐 workload 基线耗时及精度标定依据。
-- `TASK.md` 必须使用真正的 Markdown 章节标题（`## <Section>`）覆盖 `cell.preflight.task_sections` 要求的**全部章节**（如 `## Objective`、`## Scoring`、`## Start`、`## Contract`、`## Rules`、`## Correctness`、`## Workloads`、`## Engine`——严禁用行内粗体 `**Start:**` 代替标题）。
+### 第 5 步：生成三文档体系（`TASK.md`、`DEVICE.md`、`ADDITIONAL.md`）并强制跑 `run.py preflight`
+- **`TASK.md`（冻结的算子/整层契约，硬件无关）**：写清精确函数签名、算子数学语义、张量与量化 scale 布局、显存与权重布局约束、单流/无状态规则、噪声下界、保留阈值、逐 workload 基线耗时（同步写入 `timings.csv`）及精度标定依据。必须使用真正的 Markdown 章节标题（`## <Section>`）覆盖 `cell.preflight.task_sections` 要求的**全部章节**（`## Objective`、`## Scoring`、`## Start`、`## Contract`、`## Rules`、`## Correctness`、`## Workloads`、`## Engine`——严禁用行内粗体 `**Start:**` 代替标题）。
+- **`DEVICE.md`（静态站点硬件与 Profiling 手册）**：在 `campaign.json -> cell.device_doc` 统一配置（无需 `capture` 生成），包含 GPU 执行命令（`hiker gpu-run`）、退出码表以及 `ncu`/`run-iket`/`nsys` Profiling 实操规范。
+- **`ADDITIONAL.md`（任务级与动态调优指导）**：通过 `python3 <harness>/run.py render-additional slots.json --out <task>/ADDITIONAL.md` 渲染本算子特有的 `profile_focus`、`attempt_topics`、`workload_provenance` 及实现模式（**渐进优化** vs **深度重写**——是否禁止直接调用原库 fallback）；仅当老实验配置仍使用 `cell.agents_template` 时才调用 `run.py render-agents`。
 - **退出前强制自检**：结束 `capture` 阶段前必须运行 `python3 <harness>/run.py preflight --request <request.json>` 并确认输出 `PREFLIGHT PASSED`（退出码 0），确保格式、哈希与契约问题在 1 秒内当场修复，绝不在跑完数小时 GPU 校验后因格式被控制器打回。
 
 ---
@@ -89,7 +91,7 @@ description: 开源通用的算子与整层调优任务构建及运维指南 —
 ### 门控组成
 1. **形状、dtype 与有限性**：输出形状和数据类型完全一致，且所有 rank（含空闲 rank）无 `NaN`/`Inf`。
 2. **标定数值误差、MoE 路由跳变解耦与有效槽位 Top-K 重合率**：逐行与整批相对 L2 误差，配合 `atol + rtol * |ref|` 达标比例。对于包含离散 MoE top-k 路由的多层级联整层任务，BF16/FP16 的 1-ULP 级差异（如矩阵重分块或集合通信归约顺序变化）可能触发个别临界 token 切换专家、导致单行 rel-L2 尖峰；应将**算子数值正确性**（固定参考 `topk_ids` 测输出精度 + 单独校验 router logits 余弦/误差）与**多层级联统计门限**（如分位数/余弦门限而非单行最差值一票否决）解耦，将最终模型级等价性交由 E2E 语义质量门控把关。对于稀疏/Top-K 索引选择重合率门控，分母必须限定在参考输出的**有效非占位条目**（排除 `-1` 等超出 `seq_len` 的尾部填充槽），避免把短序列填充尾误算为选择偏差。
-3. **边界完整性**：全零输入行输出保持为 0；非写入区 KV/缓存与只读输入必须逐字节不变。
+3. **边界完整性与非零 Rank/Offset 通用性**：全零输入行输出保持为 0；非写入区 KV/缓存与只读输入必须逐字节不变；调用候选前把只写输出缓冲预填为 `NaN` 防止漏写元素；对含 `local_expert_offset` / EP rank 偏移的算子增加非零 offset 门控，防止写死 rank 0。
 4. **双态校验与 `rotate()` 锚点同步**：同时验证 **Eager 态** 与 **CUDA Graph 捕获 + `rotate()` 原地轮换输入后的回放**，杜绝缓存上次输出或绑死静态地址指针的作弊行为。若 `case.check()` 在对比实时 `ref` 之外还校验了引擎实录锚点输出（如实录整层 seam），`case.rotate()` **必须同步轮换或切换这些实录锚点张量**，否则轮换后的输出会与未轮换的旧锚点对拍，连 `reference.py` 自身都会误报失败。
 
 ### 标定与负对照纪律
@@ -103,7 +105,7 @@ description: 开源通用的算子与整层调优任务构建及运维指南 —
 ## 4. Cell 执行、防作弊与 GPU 卫生规范
 
 - **单流与无状态约束**：除非任务契约明确允许，候选算子必须严格在当前 stream 上执行，禁止新建额外 stream、禁止跨调用 event 软件流水线，也不得依赖调用次数或奇偶状态。
-- **强制块级算子继承（`block.* -> layer`）**：运行 `layer` Cell 时，必须从 `seeds_manifest.json` / `SEEDS.md` 中预置的全部已通过 `block.*` 最优内核起步并组合进整层实现，并直接复制预生成的 `inherited_seeds.template.json` 为 `inherited_seeds.json`（严禁手抄 `submission_id` 哈希）逐条交代每个上游块级最优解（`status` 取 `"inherited"`，或附带具体 `reason` 标记 `"superseded"` / `"rejected"`）；严禁退回未优化 `reference.py` 而丢弃上游算子收益。
+- **整层挂载全部上游块级结果（择优组合起步）**：每个 `layer` Cell 自动将所有通过的上游 `block.*` 结果（最优提交与 `candidates/` 下排名前 K 的通过候选）只读挂载到 `e2etool-seeds/`，并在 `ADDITIONAL.md` / `SEEDS.md` 写入固定引导清单。直接挑选并组合最优兼容块级内核起步，在此基础上叠加跨块与通信融合（严禁退回未优化 `reference.py` 而丢弃块级收益）；默认不要求提交 `inherited_seeds.json`（`gates.require_layer_seed_inheritance=false`）。
 - **仅限 `forward()` 计算边界**：`block.*`、`layer`、`route` Cell 内禁止改写或外提推理框架的元数据准备、KV/页表规划或 Host 记账逻辑；所有优化严格限定在 `forward()` 计算与层内集合通信之内。
 - **权重布局与显存纪律**：允许无损权重重排，但必须能在推理引擎加载阶段复现、跨 batch 宽度统一且不挤占 KV 显存；严禁按 batch 宽度私藏多份冗余权重副本。
 - **后台 GPU 作业**：长耗时 GPU 评测应以独立日志后台运行，避免前端阻塞；严禁在已持卡的作业内嵌套申请卡锁（会导致死锁）。
@@ -118,6 +120,8 @@ description: 开源通用的算子与整层调优任务构建及运维指南 —
 - [ ] Workload 契合算子类型（MoE 侧重 BS/路由；Attention 区分 `seq_len` 敏感 >= 5 种分布与固定宽度）。
 - [ ] Padding 用例严格对齐推理框架真实的 CUDA Graph `capture_bs` 粒度、DP 同步语义与源码核实的填充常量（`0` / `1` / `-1` / scratch 槽位）。
 - [ ] 长上下文 KV 回放在 Attention 与整层任务中均已将稀疏物理 page ID 压缩为稠密逻辑页池（`[0, N_used)` + 零值 scratch page）。
-- [ ] Eager 态与轮换输入后的 CUDA Graph 回放均通过冒烟与噪声标定。
+- [ ] `workload.jsonl` 前 4–6 行已排为最具代表性的 `--quick` 开发子集，且 `timings.csv`（`workload,baseline_ms,sol_ms`）已填好 2 轮基线耗时。
+- [ ] 已运行 `eval.py --profile-smoke` 核实真实生产内核（`top_kernels`），且 `baseline_table.serving_profile_ms` 与真实 `r0.baseline` 偏差在 `gates.baseline_parity_bounds` 内。
+- [ ] Eager 态与轮换输入后的 CUDA Graph 回放均通过冒烟与噪声标定（含只写输出 `NaN` 预填与非零 rank/offset 门控）。
 - [ ] 100% 注入负对照均触发 `INCORRECT_NUMERICAL` 失败。
-- [ ] 已记录并冻结 `benchmarks_sha`、`evaluator_sha256` 与 `workload_ids`。
+- [ ] 已记录并冻结 `TASK.md`（含精确语义与张量/scale 布局）、任务级 `ADDITIONAL.md`、`benchmarks_sha`、`evaluator_sha256` 与 `workload_ids`。

@@ -154,6 +154,8 @@ exec my-coding-agent --model "${MODEL}" -p "$(cat "${PROMPT_FILE}")" < /dev/null
 | `budget.parallel_tracks` | `false` | 是否并行运行 `serving_opt` 与 `kernel_layer` 并在 `compose` 合流（需同时开启 `serving_opt_enabled: true`）。 |
 | `selection.min_e2e_share` | `0.05` | 单卡算子块单独建 Cell 调优的最小基线占比门槛。 |
 | `selection.max_blocks` | `4` | 每轮最多单独调优的算子块数量，之后合入整层 `layer`。 |
+| `budget.block_fast_track_e2e` | `false` | 开启后，当通过的 `block.*` 按 Amdahl 定律计算的理论 E2E 加速比 >= `block_fast_track_min_e2e_speedup` 时，先插入 `integrate.blocks -> round.blocks -> e2e.blocks` 增量验收支路提前锁定收益，避免后续多卡 `layer` 失败导致全盘归零。 |
+| `budget.block_fast_track_min_e2e_speedup` | `1.03` | 触发强 Block 快速增量 E2E 支路的最低理论加速比。 |
 
 ### G. 验收门控（`gates`）
 
@@ -164,15 +166,20 @@ exec my-coding-agent --model "${MODEL}" -p "$(cat "${PROMPT_FILE}")" < /dev/null
 | `gates.max_peak_memory_gb` | `null` | 可选峰值显存上限（GiB）。 |
 | `gates.correctness_mode` | `"strict"` | `"strict"`（数值与语义双检）或 `"semantic"`（最终以端到端语义质量为准）。 |
 | `gates.contract_mode` | `"strict"` | `"strict"`（全量中间 Schema 校验；`autonomous` 模式默认 `"flexible"`）。**无论哪种模式，负对照（`negative_controls`）均强制拦截。** |
-| `gates.require_layer_seed_inheritance` | **`true`** | 强制要求 `layer` 阶段继承 `request.seeds` 中所有已通过的上游 `block.*` 优胜算子，并记录 `inherited_seeds` 溯源回执（`"inherited"`，或附非空 `reason` 的 `"superseded"` / `"rejected"`）。 |
+| `gates.require_layer_seed_inheritance` | **`false`** | 默认关闭：整层 `layer` 自动挂载全部通过的上游 `block.*` 结果（最优提交与前 K 名候选）并在 `ADDITIONAL.md`/`round.md` 写入固定引导，无需提交 `inherited_seeds.json`；仅在显式设为 `true` 时启用严格 JSON 回执审计。 |
+| `gates.baseline_parity_bounds` | `[0.5, 2.0]` | 离线 `baseline_table` 中位数延迟与 `serving_profile_ms` 的允许比值区间，用于拦截 `capture` 阶段的静默退化或多余主机开销。 |
+| `gates.forbidden_reference_kernels` | `[]` | 在 `smoke.top_kernels`（由 `eval.py --profile-smoke` 采集）中禁止出现的内核名正则，拦截静默回退内核。 |
+| `gates.min_block_e2e_gain` | `0.0` | `block.*` 完成后记录在 `report.json -> block_amdahl` 中的 Amdahl 预期 E2E 收益预警阈值（`0.0` 表示关闭预警）。 |
 
 ### H. Skill 与 Cell 策略（`skills`、`cell`）
 
 | 字段 | 说明 |
 |---|---|
-| `skills.cell` | 冻结后只读挂载进调优 Cell（`block`、`layer`、`route`）的方法与平台知识 Skill。 |
+| `skills.cell` | 冻结后只读挂载进调优 Cell（`block`、`layer`、`route`）的方法与平台知识 Skill；启动前强校验非空（拦截未拉取的空 git submodule）。 |
 | `skills.task_build` | 按角色分组的建任务方法 Skill：`task`、`precision`、`workload`、`dump`。 |
-| `cell.agents_template` | 站点 `AGENTS.md.in` 模板路径（`run.py check` 会校验全部 `{{slot}}` 占位符）。 |
+| `cell.device_doc` | 静态站点硬件、GPU 执行（`hiker gpu-run`）与 `ncu`/`run-iket`/`nsys` Profiling 手册（`DEVICE.md`）路径（支持单路径或按 `block`/`layer`/`route`/`default` 映射）；锁定进 `identity.json`（`files_sha256`）并校验 `cell.preflight.required_device_sections`（默认 `["Environment", "GPU", "Profiling"]`）。 |
+| `cell.additional_doc` | 可选静态用户调优指导（支持单路径或按 `default`/阶段/`block:<id>` 映射），与任务级 `profile_focus`/`attempt_topics` 及控制器动态块合并为 `ADDITIONAL.md`；不锁定哈希，同时支持运行目录热覆盖 `additional_override.md`。 |
+| `cell.agents_template` | 兼容旧版站点 `AGENTS.md.in` 模板路径。 |
 | `cell.driver` | 可选外部 Cell 生命周期驱动配置（`prepare`、`launch`、`result` 收集器、各阶段时长），见下方参考表。 |
 
 #### Cell 驱动配置参考
@@ -184,18 +191,19 @@ exec my-coding-agent --model "${MODEL}" -p "$(cat "${PROMPT_FILE}")" < /dev/null
 | `seed` | `{source, ref?}`：Cell 初始化 clone 的 Git 仓库；省略则为空目录。 |
 | `files` | 每次启动前写入 Cell 的文件：内联文本或 `@文件.in` 渲染占位符；其余 `@文件` 原样复制。 |
 | `prepare` / `launch` | 一次性准备命令 / 长驻启动命令（提前退出则按剩余时间重启）。 |
-| `agent_dir` / `visible_root` | `TASK.md`、`AGENTS.md` 与 `seeds_dir` 相对 Cell 的目录，以及容器内挂载可见路径（用于生成 Skill 索引）。 |
-| `result` | `{kind: "hiker_ledger", run_dir}`（内置 [EvoKernel](https://github.com/infinigence/EvoInf-EvoKernel)）或 `{kind: "command", argv}`（写入 `{output}`：`evaluations`、`kernel_exports`、`best`）。 |
-| `hours` | `block`、`layer`、`route` 各自的墙钟预算（小时）。 |
-| `finish_on` | `"deadline"`（默认，跑满预算）或 `"result"`（Agent 退出且 `result` 校验通过即结束）。 |
-| `done_marker` / `idle_exit_s` | 提前完成标记与空转快退保护（`fast_window_s` / `fast_rounds`）。 |
+| `agent_dir` / `visible_root` | `TASK.md`、`DEVICE.md`、`ADDITIONAL.md` 与 `seeds_dir` 相对 Cell 的目录，以及容器内挂载可见路径（用于生成 Skill 索引）。 |
+| `result` | `{kind: "hiker_ledger", run_dir, max_candidate_exports?}`（内置 [EvoKernel](https://github.com/infinigence/EvoInf-EvoKernel)，自动导出最优及前 K 名通过提交）或 `{kind: "command", argv}`（写入 `{output}`：`evaluations`、`kernel_exports`、`best`）。 |
+| `hours` / `min_hours` / `max_hours` | `block`、`layer`、`route` 各自的基准、最短与最长墙钟预算（小时）。 |
+| `finish_on` | `"adaptive"`（Hiker 脚手架默认：由 EvoKernel ledger 驱动，有提分按 `momentum_minutes`/`extend_step_hours` 自动续期，停滞按 `plateau_minutes` 早停）、`"deadline"` 或 `"result"`。 |
+| `fast_crash_s` / `max_fast_crashes` | 非零崩溃快速熔断（默认 `300` 秒内连续崩溃 `3` 次即熔断），将退出码与 `run.log` 尾部报错直接写入 `result.json`。 |
+| `done_marker` / `idle_exit_s` | 提前完成标记与正常空转快退保护（`fast_window_s` / `fast_rounds`）。 |
 | `rounds_glob` / `probe_argv` | 可选空转探测：回合停滞时暂停探测，恢复后自动顺延截止时间。 |
 | `driver_pattern` / `agent_cli_pattern` / `prune_glob` / `fixlock_argv` | 清理孤儿进程、清理临时目录与修复设备锁的钩子。 |
 | `contract_fields` / `required_files` / `capture_instructions` | 传递给 `capture` 的额外契约字段、必选注册文件与附加说明。 |
 | `agents` | `{角色: 模型}` 映射，渲染到 `{agent.<角色>}` 并记入 `result.json` 的 `agent_models`。 |
 
-- **占位符**：`{task}`、`{stage}`、`{seconds_left}`、`{optimizer}`、`{model}`、`{baseline_model}`、`{python}`、`{gpus}`、`{attempt}`、`{root}`、`{contract.<字段>}`、`{var.<名字>}`、`{agent.<角色>}`（collector 另有 `{output}`）。设备号必须全部来自 `{gpus}`（配置校验会拒绝在 `vars` 中硬编码设备号）。
-- **快照一致性**：`@文件` 模板与 `AGENTS.md.in` 的 SHA-256 记录在 `identity.json`（`files_sha256`）。运行中途修改会阻止 `resume`，需新建 run 或通过 `run.py extend <run>` 登记（记录在 `migrations.json`）。
+- **占位符**：`{task}`、`{stage}`、`{seconds_left}`、`{optimizer}`、`{model}`、`{baseline_model}`、`{bench_assets}`、`{python}`、`{gpus}`、`{attempt}`、`{root}`、`{seeds_dir}`、`{seeds_manifest}`、`{contract.<字段>}`、`{var.<名字>}`、`{agent.<角色>}`（collector 另有 `{output}`）。设备号必须全部来自 `{gpus}`（配置校验会拒绝在 `vars` 中硬编码设备号）。
+- **快照一致性**：`@文件` 模板、`cell.device_doc` 与旧版 `AGENTS.md.in` 的 SHA-256 记录在 `identity.json`（`files_sha256`）。运行中途修改会阻止 `resume`，需新建 run 或通过 `run.py extend <run>` 登记；`cell.additional_doc` 与 `<run>/additional_override.md` 允许跨轮热改。
 
 ---
 

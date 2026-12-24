@@ -55,6 +55,71 @@ def render(template, values):
     return text
 
 
+def hydrate_hiker_skill_submodules(hiker_dir: Path) -> list[str]:
+    """Populate empty EvoKernel ``skills/*`` submodule dirs from the local git origin chain.
+
+    ``git clone`` of an EvoKernel checkout leaves submodule directories (e.g. ``skills/KernelWiki``,
+    ``skills/iket-profiling-skill``, ``skills/ncu-report-skill``) empty. Walking local ``origin``
+    remotes up to 3 hops restores populated skill trees into the isolated cell snapshot before
+    preflight runs.
+    """
+    hiker_dir = Path(hiker_dir).resolve()
+    dst_skills = hiker_dir / "skills"
+    if not dst_skills.is_dir():
+        return []
+    empty_dirs = [
+        child
+        for child in sorted(dst_skills.iterdir())
+        if child.is_dir()
+        and not child.name.startswith(".")
+        and not any(p.is_file() and ".git" not in p.parts for p in child.rglob("*"))
+    ]
+    if not empty_dirs:
+        return []
+
+    # Discover candidate local source repos by following `git remote get-url origin`.
+    sources: list[Path] = []
+    cur = hiker_dir
+    seen = {str(cur)}
+    for _ in range(3):
+        proc = subprocess.run(
+            ["git", "-C", str(cur), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+        )
+        raw = (proc.stdout or "").strip()
+        if proc.returncode != 0 or not raw or "://" in raw or raw.startswith("git@"):
+            break
+        cand = Path(raw).expanduser()
+        if not cand.is_absolute():
+            cand = (cur / cand).resolve()
+        else:
+            cand = cand.resolve()
+        if str(cand) in seen or not cand.is_dir():
+            break
+        seen.add(str(cand))
+        sources.append(cand)
+        cur = cand
+
+    hydrated: list[str] = []
+    for dst_child in empty_dirs:
+        for src_repo in sources:
+            src_child = src_repo / "skills" / dst_child.name
+            if not src_child.is_dir():
+                continue
+            if any(p.is_file() and ".git" not in p.parts for p in src_child.rglob("*")):
+                shutil.rmtree(dst_child)
+                shutil.copytree(
+                    src_child,
+                    dst_child,
+                    symlinks=True,
+                    ignore=shutil.ignore_patterns(".git"),
+                )
+                hydrated.append(dst_child.name)
+                break
+    return hydrated
+
+
 def audit_skill_dirs(root: Path) -> list[dict]:
     """Return file-count and byte-size stats for every skill subdirectory under ``root``."""
     root = Path(root)
@@ -223,6 +288,7 @@ def write_cell_flow(
     *,
     e2e_dir: Path | None = None,
     seeds_manifest: Path | None = None,
+    bench_assets: str | Path | None = None,
 ) -> dict:
     """Generate a run-local EvoKernel flow (`flow/flow.py` + `flow/prompts/round.md`).
 
@@ -326,6 +392,13 @@ def write_cell_flow(
             f"{receipt_note}"
         )
 
+    assets_line = ""
+    if bench_assets and str(bench_assets).strip():
+        assets_line = (
+            f"\n- **Read-only task assets (`bench_assets`)**: `{bench_assets}` "
+            "(lightweight `capture/`, `baselines/`, `references/`, `docs/`; model weights are read on demand from the read-only checkpoint — never copy weights or dumps into `submit/` or `state/`)."
+        )
+
     round_md = f"""You are an autonomous GPU kernel optimization agent named **{{{{AGENT_NAME}}}}** optimizing **`{task_id}`**. This is round **{{{{ROUND}}}}**.
 
 ## Read these first (MANDATORY)
@@ -336,14 +409,14 @@ Your working directory is `{{{{SUBMIT_DIR}}}}`. Keep deliverables (`kernel.py`, 
 {layer_seed_block}
 ## EvoKernel GPU & Profiling Workflow
 
-- **Profile first, then optimize**: before writing or tuning a kernel, run NCU / IKET / nsys (see `DEVICE.md`) on representative wide and narrow workloads to identify the real bottleneck (memory bandwidth, compute/TC utilization, launch overhead, register spills, or sync bubbles).
+- **Profile first, then optimize**: before writing or tuning a kernel, run `ncu` / `run-iket` / `nsys` (exact commands & exit codes in `DEVICE.md`) on representative widest and narrowest workloads to identify the real bottleneck (memory bandwidth, compute/TC utilization, launch overhead, register spills, or sync bubbles).{assets_line}
 - **GPU execution via EvoKernel (`hiker`)**:
   - Profiling & microbenchmarks: `hiker gpu-run -o $PWD/../state/logs/<name>.log --timeout 1800 <cmd...>` (**always pass `-o` with an absolute path under the task dir; NEVER put `--` before `<cmd>`!**)
   - Fast iteration: `hiker selftest --quick --timeout 1800`
   - Full verification: `hiker selftest --full --timeout 3000`
-  - Official submission: `hiker submit -m "what changed and measured speedup"` (check async status with `hiker status [ticket]`)
-- **Workspace hygiene**: write profiling outputs under `{{{{STATE_DIR}}}}/profiles/` and helper/A-B scripts under `{{{{STATE_DIR}}}}/tools/` (outside `{{{{SUBMIT_DIR}}}}` so `hiker submit` archives stay small and clean). Summarize large NCU/IKET/nsys traces to markdown and delete raw multi-GB blobs after reading.
-- **Measurement discipline**: verify correctness and A/B speedup on multiple representative workloads before keeping a change; keep only improvements exceeding the noise-calibrated keep threshold in `TASK.md`; record every decided attempt (kept, tie, slower, incorrect, abandoned) in `{{{{STATE_DIR}}}}/attempts/`.
+  - Official submission: `hiker submit -m "what changed and measured speedup"` (**do NOT block with `--wait`**; continue working while the broker scores asynchronously and check `hiker status [ticket]` later)
+- **Workspace hygiene**: write profiling outputs under `{{{{STATE_DIR}}}}/profiles/` (new dir per run; run `ncu`/`run-iket`/`nsys` separately) and helper/A-B scripts under `{{{{STATE_DIR}}}}/tools/` (outside `{{{{SUBMIT_DIR}}}}` so `hiker submit` archives stay small and clean). Summarize large traces to markdown and delete raw multi-GB blobs after reading.
+- **Measurement & attempts log discipline**: verify correctness and A/B speedup on >= 6 representative points before keeping a change; keep only improvements exceeding the noise-calibrated keep threshold in `TASK.md`; append every decided attempt (`idea / change / measurement / verdict / lesson`) to `{{{{STATE_DIR}}}}/attempts/topics/<topic>.md` and add one row to `{{{{STATE_DIR}}}}/attempts/SKILL.md`.
 
 ## Hard Rules (binding)
 
@@ -738,10 +811,12 @@ def main(argv=None):
     env = dict(os.environ)
     env.update(kv.split("=", 1) for kv in a.env)
 
-    # Canonical read-only benchmark assets directory (--bench-assets or E2E_BENCH_ASSETS_DIR).
+    # Canonical lightweight read-only task assets directory (--bench-assets or E2E_BENCH_ASSETS_DIR).
     bench_assets = a.bench_assets or env.get("E2E_BENCH_ASSETS_DIR", "")
+    resolved_assets = ""
     if bench_assets and Path(bench_assets).is_dir():
         resolved_assets = str(Path(bench_assets).resolve())
+        env["E2E_BENCH_ASSETS_DIR"] = resolved_assets
         if not env.get("HIKER_BENCH_REPO"):
             env["HIKER_BENCH_REPO"] = resolved_assets
         elif str(Path(env["HIKER_BENCH_REPO"]).resolve()) != resolved_assets:
@@ -752,6 +827,11 @@ def main(argv=None):
     auto_ro = discover_workload_ro_mounts(a.hiker, a.task)
     if auto_ro:
         env["HIKER_EXTRA_RO_MOUNTS"] = merge_ro_mounts(env.get("HIKER_EXTRA_RO_MOUNTS", ""), auto_ro)
+
+    # Restore any empty git-submodule skill trees from local origin snapshots before preflight.
+    hydrated_skills = hydrate_hiker_skill_submodules(a.hiker)
+    if hydrated_skills:
+        print(f"[hiker-cell] hydrated empty skill submodules from origin: {hydrated_skills}", flush=True)
 
     # Fail-fast preflight on EvoKernel checkout (empty skill submodules & required patches).
     req_gpus = task_required_gpus(a.hiker, a.task)
@@ -772,6 +852,7 @@ def main(argv=None):
             a.task,
             e2e_dir=run / "e2e",
             seeds_manifest=Path(a.seeds_manifest) if a.seeds_manifest else None,
+            bench_assets=resolved_assets or None,
         )
 
     timings_complete = has_complete_timings_csv(a.hiker, a.task)
@@ -817,6 +898,7 @@ def main(argv=None):
         "budget_seconds": budget,
         "timings_csv_complete": timings_complete,
         "seed_eval_disabled": timings_complete,
+        "bench_assets": resolved_assets or None,
         "flow": flow_meta,
         "skills": skills,
         "staged_skill_stats": staged_skill_stats,

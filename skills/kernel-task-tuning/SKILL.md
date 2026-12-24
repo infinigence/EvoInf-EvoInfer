@@ -50,21 +50,33 @@ tuning cells (`block.*`, `layer`, `route`) for large-model inference.
    in `smoke.json` (blocking silent fallback kernels) and record `serving_profile_ms` in
    `baseline_table.json` to prove offline baseline latency matches live `r0.baseline` within
    `gates.baseline_parity_bounds` (default `[0.5, 2.0]`).
-4. **Read-only weights, never copied**: Load per-rank weight shards directly from the
-   read-only `<checkpoint>` mount and apply the engine's own weight post-processing. Never
-   copy checkpoints into task or cell directories.
-5. **Frozen external workloads**: Store recorded activations under `<workloads>` (read-only)
-   and pin exact SHA-256 digests (`benchmarks_sha`, `evaluator_sha256`). Never edit shared
-   evaluator code while a run is active.
+4. **Read-only weights read on demand, never copied**: Load ONLY the target >= 3 layers' weight
+   shards on demand directly from the read-only `<checkpoint>` mount (e.g., via `safetensors.safe_open`
+   and the checkpoint index) and apply the engine's own post-load weight transform in `setup()`.
+   Never copy checkpoint weights into task, cell, or asset directories.
+5. **Lightweight canonical read-only task package (`bench_assets/`)**: Store lightweight task assets
+   (`capture/` steady-state tensors + `meta.json` sha256, `baselines/` read-only engine source for
+   semantics, optional `references/` prior winning seed, and `docs/`) under the run's canonical
+   `request.bench_assets_dir`, and pin exact SHA-256 digests (`benchmarks_sha`, `evaluator_sha256`).
+   Never edit shared evaluator code while a run is active.
 
 ---
 
 ## 2. Step-by-Step Task Construction
 
-### Step 1: Define the Exact Operator Contract
-Specify the per-rank mathematical definition, input/output shapes and dtypes, collective
-boundaries (rank-local blocks exclude collectives; `layer` owns them), weight-layout
-constraints, and starting baseline seed.
+### Step 1: Define the Exact Operator Contract & Minimal 5-File Task Package
+- Specify the per-rank mathematical definition (**exact operation semantics**, accumulation dtype,
+  activation/norm formulas), input/output tensor **shapes, dtypes, and quantized weight/scale
+  swizzle layouts** (so tuning agents never waste rounds reverse-engineering layouts), collective
+  boundaries (rank-local blocks exclude collectives; `layer` owns them), write-only output `NaN`
+  pre-fill rules, and starting baseline/seed mode.
+- For EvoKernel/Hiker custom ops, package the minimal 5-file op directory (`definition.json`,
+  `reference.py`, `workload.jsonl`, `timings.csv`, `eval.py` — no `baseline.py` needed once
+  `timings.csv` records `workload,baseline_ms,sol_ms` for every workload row) paired with the
+  lightweight read-only `request.bench_assets_dir` (`capture/`, `baselines/`, `references/`, `docs/`).
+- **Order the leading 4–6 lines of `workload.jsonl` as the representative `--quick` dev subset**
+  (covering narrowest, mid, widest, padded, and skewed/long-tail cases), because EvoKernel's
+  `hiker selftest --quick` and `hiker submit` pre-check slice the first lines of `workload.jsonl`.
 
 ### Step 2: Minimal Steady-State Seed Recording (Single Server Boot)
 - **Verify & rewrite capture hooks for the live serving engine/version**: Any pre-existing
@@ -199,16 +211,22 @@ development subset):
   canonical `sys.modules` alias registered by `engine_reference`, never via unbound module-local
   globals.
 
-### Step 5: Generate `TASK.md` and `AGENTS.md` (and Run `run.py preflight`)
-- Always render `AGENTS.md` from the experiment's template (`run.py render-agents`); never
-  copy another experiment's instructions.
-- Document the exact call signature, memory/weight-layout limits, single-stream/stateless
-  rules, measured noise floor, keep threshold, per-workload baseline latencies, and how
-  precision bounds were calibrated.
-- Include a real Markdown heading (`## <Section>`) for **every** section required by
-  `cell.preflight.task_sections` (for example `## Objective`, `## Scoring`, `## Start`,
-  `## Contract`, `## Rules`, `## Correctness`, `## Workloads`, `## Engine` — never inline
-  bold such as `**Start:**`).
+### Step 5: Generate Three-Document Cell Setup (`TASK.md`, `DEVICE.md`, `ADDITIONAL.md`) & Run `run.py preflight`
+- **`TASK.md` (frozen contract, hardware-agnostic)**: Document the exact call signature, operation
+  semantics, tensor/scale swizzle layouts, memory/weight-layout limits, single-stream/stateless
+  rules, measured noise floor, keep threshold, per-workload baseline latencies (also written to
+  `timings.csv`), and how precision bounds were calibrated. Include a real Markdown heading
+  (`## <Section>`) for **every** section required by `cell.preflight.task_sections` (`## Objective`,
+  `## Scoring`, `## Start`, `## Contract`, `## Rules`, `## Correctness`, `## Workloads`, `## Engine`
+  — never inline bold such as `**Start:**`).
+- **`DEVICE.md` (static site hardware & profiling handbook)**: Configured once in `campaign.json ->
+  cell.device_doc` (not generated by `capture`); carries GPU execution commands (`hiker gpu-run`),
+  exit codes, and `ncu` / `run-iket` / `nsys` profiling recipes.
+- **`ADDITIONAL.md` (task-level & dynamic tuning guidance)**: Render task-level `profile_focus`,
+  `attempt_topics`, `workload_provenance`, and implementation mode (**incremental** vs **deep
+  rewrite** — e.g., whether calling the stock baseline library in-place is forbidden) via
+  `python3 <harness>/run.py render-additional slots.json --out <task>/ADDITIONAL.md` (or legacy
+  `run.py render-agents` only if the campaign still uses `cell.agents_template`).
 - **Mandatory pre-exit preflight**: Before finishing `capture`, always run
   `python3 <harness>/run.py preflight --request <request.json>` and verify `PREFLIGHT PASSED`
   (exit code 0) so any missing heading, digest mismatch, or contract error is fixed in seconds
@@ -232,8 +250,10 @@ development subset):
    For sparse/top-k index-selection overlap gates, restrict the denominator to the reference's
    **valid** (non-sentinel / non-`-1`) entries so padding tails past `seq_len` are never miscounted
    as selection misses.
-3. **Boundary integrity**: All-zero input rows stay zero; untouched KV/cache regions and
-   read-only inputs remain byte-equal.
+3. **Boundary integrity & rank/offset generality**: All-zero input rows stay zero; untouched
+   KV/cache regions and read-only inputs remain byte-equal; pre-fill write-only output buffers with
+   `NaN` before calling the candidate so unwritten elements fail immediately; for EP/rank-offset
+   operators, include a non-zero `local_expert_offset` / rank gate so kernels cannot hardcode rank 0.
 4. **Dual-phase verification & `rotate()` anchor synchronization**: Verify both **eager**
    execution and **CUDA-graph capture + replay after rotating inputs in place (`rotate()`)**,
    preventing output caching or hardcoded buffer-address assumptions. Whenever `case.check()`
@@ -266,13 +286,13 @@ development subset):
 - **Single-stream and stateless rule**: Unless a task explicitly permits multi-stream
   execution, candidate kernels must execute strictly on the current stream with no extra
   streams, no cross-call event pipelining, and no dependence on call count or call parity.
-- **Mandatory block-to-layer inheritance**: When running a `layer` cell, start from every
-  passing upstream `block.*` seed staged under `seeds_manifest.json` / `SEEDS.md`, compose all
-  passing block winners into the layer kernel, and copy the pre-staged
-  `inherited_seeds.template.json` to `inherited_seeds.json` (never hand-type `submission_id`
-  hashes) accounting for every passing block seed (`status: "inherited"`, or `"superseded"` /
-  `"rejected"` with an explicit `reason`). Never discard passing block kernels by starting from
-  unoptimized `reference.py`.
+- **Upstream block results mounted for `layer` (select & compose best)**: Every `layer` cell
+  automatically receives ALL passing upstream `block.*` results (best commit plus ranked passing
+  `candidates/`) mounted read-only under `e2etool-seeds/` alongside a fixed starting-point section
+  in `ADDITIONAL.md` / `SEEDS.md`. Select and compose the fastest compatible block kernels as the
+  layer starting point (never discard verified block wins by restarting blindly from unoptimized
+  `reference.py`), and build cross-block/collective fusion on top. No `inherited_seeds.json`
+  paperwork is required by default (`gates.require_layer_seed_inheritance` defaults to `false`).
 - **Forward-compute-only boundary**: Do not rewrite serving-framework metadata preparation,
   KV/page-table planners, or host bookkeeping inside `block.*` / `layer` / `route` cells; keep
   all optimizations strictly inside `forward()` compute and in-layer collectives.
@@ -294,6 +314,8 @@ development subset):
 - [ ] Workloads match the operator family (MoE batch/routing; attention `seq_len`-sensitive >= 5 distributions vs fixed-width).
 - [ ] Padded workloads match the serving framework's actual CUDA-graph `capture_bs` granularity, DP-gather semantics, and source-verified fill constants (`0` / `1` / `-1` / scratch slot).
 - [ ] Long-context KV replay compacts sparse physical page IDs into a dense pool (`[0, N_used)` + zero scratch page) in **both** attention and whole-layer tasks.
-- [ ] Smoke & noise runs pass on both eager and rotated CUDA-graph replay.
+- [ ] `workload.jsonl` orders the leading 4–6 lines as the representative `--quick` dev subset; `timings.csv` (`workload,baseline_ms,sol_ms`) is pre-filled from 2x baseline runs.
+- [ ] `eval.py --profile-smoke` verified real production kernels (`top_kernels`), and `baseline_table.serving_profile_ms` matches live `r0.baseline` within `gates.baseline_parity_bounds`.
+- [ ] Smoke & noise runs pass on both eager and rotated CUDA-graph replay (with write-only `NaN` pre-fill and non-zero rank/offset gate when applicable).
 - [ ] 100% of injected negative controls fail with `INCORRECT_NUMERICAL`.
-- [ ] `benchmarks_sha`, `evaluator_sha256`, and `workload_ids` are recorded and frozen.
+- [ ] `TASK.md` (with exact semantics & tensor/scale layouts), task-level `ADDITIONAL.md`, `benchmarks_sha`, `evaluator_sha256`, and `workload_ids` are recorded and frozen.

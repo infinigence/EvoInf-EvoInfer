@@ -878,6 +878,46 @@ def _dispersion(values, method="pstdev"):
     return 0.0 if mean == 0 else statistics.pstdev(values) / abs(mean)
 
 
+def _sample_prompt_key(sample):
+    reqs = sample.get("requests")
+    if not isinstance(reqs, list) or not reqs:
+        return None
+    ids = []
+    for req in reqs:
+        if not isinstance(req, dict):
+            return None
+        rid = req.get("id")
+        if not isinstance(rid, str) or not rid:
+            return None
+        ids.append(rid)
+    return tuple(sorted(ids))
+
+
+def _repetition_dispersion(samples, speed_key, method):
+    """Dispersion across repeated measurements of the same workload.
+
+    In ABBA runs with multiple waves per session, each wave may run a different
+    prompt set (e.g. two distinct bs=1 prompts with different speculative accept
+    lengths) that is repeated across A1/A2 and B1/B2. Pooling distinct prompt
+    sets conflates inter-prompt heterogeneity with measurement instability.
+    When every distinct prompt set in ``samples`` is repeated at least twice,
+    report the worst-case (max) within-prompt-set dispersion so genuine
+    instability on any prompt set is still caught while inter-prompt variance
+    does not cause false CV rejections.
+    """
+    values = [s.get(speed_key) for s in samples]
+    raw_cv = _dispersion(values, method)
+    keys = [_sample_prompt_key(s) for s in samples]
+    if None in keys:
+        return raw_cv, raw_cv, "flat"
+    groups = {}
+    for key, val in zip(keys, values):
+        groups.setdefault(key, []).append(val)
+    if len(groups) < 2 or not all(len(vals) >= 2 for vals in groups.values()):
+        return raw_cv, raw_cv, "flat"
+    return max(_dispersion(vals, method) for vals in groups.values()), raw_cv, "within_prompt_set"
+
+
 def _case_cv_limit(max_cv_gate, case_id):
     if isinstance(max_cv_gate, dict):
         return max_cv_gate.get(case_id, max_cv_gate.get("default"))
@@ -988,8 +1028,8 @@ def compare(result, gates):
         case_speedups[case] = ratio
         if ratio < 1 - gates["max_case_regression"]:
             reasons.append(f"{case}: {speed_key} regression ({ratio:.4f}x)")
-        base_cv = _dispersion(before, cv_method)
-        cand_cv = _dispersion(after, cv_method)
+        base_cv, raw_base_cv, base_cv_scope = _repetition_dispersion(a, speed_key, cv_method)
+        cand_cv, raw_cand_cv, cand_cv_scope = _repetition_dispersion(b, speed_key, cv_method)
         base_limit = _case_cv_limit(gates["max_cv"], case)
         if base_limit is not None:
             eff_limit = (
@@ -999,8 +1039,11 @@ def compare(result, gates):
             )
             case_stability[case] = {
                 "method": cv_method,
+                "scope": cand_cv_scope if cand_cv_scope == base_cv_scope else f"{base_cv_scope}/{cand_cv_scope}",
                 "baseline_cv": round(base_cv, 6),
                 "candidate_cv": round(cand_cv, 6),
+                "raw_baseline_cv": round(raw_base_cv, 6),
+                "raw_candidate_cv": round(raw_cand_cv, 6),
                 "effective_limit": round(eff_limit, 6),
             }
             if adaptive_factor is not None:

@@ -454,15 +454,22 @@ def _extract_spec_fields(obj):
     return None
 
 
-def stream_chat(site, messages, max_tokens, extra):
-    body = json.dumps({
-        "model": site.api.served_model, "messages": messages, "max_tokens": max_tokens,
-        "stream": True, "stream_options": {"include_usage": True}, **extra,
-    }).encode()
-    req = urllib.request.Request(
-        site.api.base_url + "/v1/chat/completions", data=body,
-        headers={"content-type": "application/json", "accept": "text/event-stream"},
-    )
+def stream_chat(site, messages, max_tokens, extra, *, start_barrier=None):
+    try:
+        body = json.dumps({
+            "model": site.api.served_model, "messages": messages, "max_tokens": max_tokens,
+            "stream": True, "stream_options": {"include_usage": True}, **extra,
+        }).encode()
+        req = urllib.request.Request(
+            site.api.base_url + "/v1/chat/completions", data=body,
+            headers={"content-type": "application/json", "accept": "text/event-stream"},
+        )
+    except Exception:
+        if start_barrier is not None:
+            start_barrier.abort()
+        raise
+    if start_barrier is not None:
+        start_barrier.wait(timeout=30)
     started = time.time()
     ttft = None
     times, all_times, content, reasoning, chunks, empty_frames = [], [], [], [], 0, 0
@@ -556,6 +563,11 @@ class MemorySampler(threading.Thread):
 
 
 def fire(site, requests, concurrency):
+    n = len(requests)
+    if concurrency > 1 and 1 < n <= concurrency:
+        barrier = threading.Barrier(n)
+        with ThreadPoolExecutor(concurrency) as pool:
+            return list(pool.map(lambda r: stream_chat(site, *r, start_barrier=barrier), requests))
     with ThreadPoolExecutor(concurrency) as pool:
         return list(pool.map(lambda r: stream_chat(site, *r), requests))
 
