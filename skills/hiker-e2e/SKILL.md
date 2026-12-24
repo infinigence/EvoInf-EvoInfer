@@ -149,12 +149,18 @@ Validate on a leased GPU inside the evaluation image before freezing:
   is passed—stages every passing upstream `block.*` winner into
   `hiker-run/.agent-home/claude/e2etool-seeds/` alongside an `e2etool-layer-seeds` skill inside
   the agent container.
-- **Mandatory block-to-layer inheritance**: When `gates.require_layer_seed_inheritance` is `true`
-  (the default), every `layer` cell MUST inherit all passing upstream `block.*` winners staged in
-  `~/.claude/e2etool-seeds/` and commit `inherited_seeds.json` in its submission root. The ledger
-  collector (`e2e_harness.hiker.ledger`) automatically extracts `inherited_seeds.json` from the
-  authoritative evaluated commit, and controller validation rejects any `layer` result that
-  silently drops a passing block seed.
+- **Upstream block results mounted for `layer` (no mandatory JSON paperwork by default)**:
+  Every `layer` cell automatically receives ALL passing upstream `block.*` results (best commit
+  plus top-K passing candidates under `candidates/`) mounted read-only in
+  `~/.claude/e2etool-seeds/` alongside a fixed starting-point section in `ADDITIONAL.md` and
+  `round.md` so the `layer` agent selects and composes the fastest compatible block kernels and
+  builds cross-block/collective fusion on top. `gates.require_layer_seed_inheritance` defaults to
+  `false` (set `true` only if you explicitly want the strict `inherited_seeds.json` receipt gate).
+- **Ledger-driven adaptive budget & fast-crash circuit breaker**: `cell_campaign` monitors
+  EvoKernel's `ledger/submissions.csv` and `submit/` commits (`hiker_progress`) so `finish_on:
+  adaptive` automatically extends high-momentum cells up to `max_hours` and stops plateaued cells
+  after `plateau_minutes`. Repeated rapid non-zero exits (`max_fast_crashes` within
+  `fast_window_s`) trip the circuit breaker immediately and surface the tail of `run.log`.
 - **Forward-compute-only scope**: Optimize only forward-pass compute and in-layer collectives;
   serving-framework metadata preparation, KV/page-table planning, and host bookkeeping are out of
   scope.

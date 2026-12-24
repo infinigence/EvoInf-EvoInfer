@@ -38,13 +38,17 @@ class Watch:
     rounds_gained: int
     idle_exits: int = 0
     result_ok: bool = False
+    fast_crashes: int = 0
 
 
 def decide(w, driver, can_probe):
-    """One supervisor tick: finish, continue, wait, stop, start, pause or tick."""
+    """One supervisor tick: finish, crash_stop, continue, wait, stop, start, pause or tick."""
     left = w.deadline - w.now
     if not w.launcher_alive and (w.result_ok or w.idle_exits >= driver["fast_rounds"]):
         return "finish"
+    max_crashes = int(driver.get("max_fast_crashes", 0) or 0)
+    if not w.launcher_alive and max_crashes > 0 and w.fast_crashes >= max_crashes:
+        return "crash_stop"
     if w.done:
         if left > DONE_SLACK_S and not w.launcher_alive:
             return "continue"
@@ -88,6 +92,10 @@ class Campaign:
         self.launched_at = 0.0
         self.noted_pid = None
         self.idle_ends = []
+        self.crash_ends = []
+        self.last_exit_code = None
+        self.crash_reason = None
+        self._last_hiker_progress = None
         self.rounds_seen = []
         self.adaptive_decision = None
         self.extensions_applied = []
@@ -496,7 +504,7 @@ class Campaign:
         stage = self.request.get("stage")
         block_seeds = required_block_seeds(self.request)
         require_inherit = bool(
-            (self.request.get("config", {}).get("gates") or {}).get("require_layer_seed_inheritance", True)
+            (self.request.get("config", {}).get("gates") or {}).get("require_layer_seed_inheritance", False)
         )
         if stage in ("block", "route"):
             append_dynamic_guidance(
@@ -519,10 +527,15 @@ class Campaign:
         target = self.agent_dir / self.driver["seeds_dir"]
         target.mkdir(parents=True, exist_ok=True)
         mandatory = stage == "layer" and bool(block_seeds) and require_inherit
+        has_layer_blocks = stage == "layer" and bool(block_seeds)
         title = (
             "# MANDATORY Upstream Block Seeds staged by e2etool (MUST inherit into layer)"
             if mandatory
-            else "# Judged bests staged by e2etool (read-only references)"
+            else (
+                "# Upstream Block Results staged by e2etool (select and compose the best for layer)"
+                if has_layer_blocks
+                else "# Judged bests staged by e2etool (read-only references)"
+            )
         )
         index = [title, ""]
         manifest_entries = []
@@ -545,11 +558,59 @@ class Campaign:
                         "sha256": hashlib.sha256(dest.read_bytes()).hexdigest(),
                     }
                 )
-            tag = " [MANDATORY block seed]" if (mandatory and is_block) else ""
+            staged_candidates = []
+            for c_idx, cand in enumerate(seed.get("candidate_exports") or [], start=1):
+                c_rank = int(cand.get("rank") or c_idx)
+                c_sub = str(cand.get("submission_id") or f"rank{c_rank}")
+                c_slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", c_sub)[:32]
+                c_dir = folder / "candidates" / f"rank{c_rank}-{c_slug}"
+                c_files = []
+                for item in cand.get("exports") or []:
+                    src = Path(item["path"])
+                    if not src.is_file():
+                        continue
+                    parts = src.parts
+                    if "exports" in parts:
+                        after = parts[parts.index("exports") + 1 :]
+                        # Strip the per-commit subdirectory under exports/ (e.g. exports/<commit12>/kernel.py)
+                        # so files land cleanly at candidates/rankK-<sub_id>/kernel.py.
+                        rel = Path(*after[1:]) if len(after) >= 2 else Path(*after)
+                    else:
+                        rel = Path(src.name)
+                    dest = c_dir / rel
+                    if not dest.exists():
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(src, dest)
+                    c_files.append(
+                        {
+                            "relpath": rel.as_posix(),
+                            "path": str(dest.resolve()),
+                            "sha256": hashlib.sha256(dest.read_bytes()).hexdigest(),
+                        }
+                    )
+                if c_files:
+                    staged_candidates.append(
+                        {
+                            "rank": c_rank,
+                            "submission_id": c_sub,
+                            "all_geomean": cand.get("all_geomean", "unknown"),
+                            "score_mean": cand.get("score_mean"),
+                            "msg": (cand.get("msg") or "").strip(),
+                            "rel_dir": f"{seed['name']}/candidates/rank{c_rank}-{c_slug}",
+                            "files": c_files,
+                        }
+                    )
+            tag = " [MANDATORY block seed]" if (mandatory and is_block) else (" [block result]" if (has_layer_blocks and is_block) else "")
             index.append(
                 f"- `{seed['name']}/`{tag}: source=`{seed['source']}`, "
-                f"submission_id=`{seed['submission_id']}`, geomean all={seed['all_geomean']}"
+                f"best submission_id=`{seed['submission_id']}`, geomean all={seed['all_geomean']}"
             )
+            for sc in staged_candidates:
+                msg_part = f" — {sc['msg']}" if sc["msg"] else ""
+                index.append(
+                    f"  - candidate rank #{sc['rank']} (`{sc['rel_dir']}/`): "
+                    f"submission_id=`{sc['submission_id']}`, geomean={sc['all_geomean']}{msg_part}"
+                )
             manifest_entries.append(
                 {
                     "name": seed["name"],
@@ -559,6 +620,7 @@ class Campaign:
                     "is_block_seed": is_block,
                     "staged_dir": str(folder.resolve()),
                     "files": staged_files,
+                    "candidates": staged_candidates,
                 }
             )
         if mandatory:
@@ -603,33 +665,55 @@ class Campaign:
                 "- Serving-framework metadata preparation, KV/page-table planning, and cross-layer host "
                 "bookkeeping are OUT OF SCOPE — consume already-prepared metadata tensors as read-only inputs.",
             ]
-            if mandatory:
+            if has_layer_blocks:
                 lines.append("")
-                lines.append(
-                    f"MANDATORY BLOCK-SEED INHERITANCE (`gates.require_layer_seed_inheritance=true`): "
-                    f"staged under `{self.driver['seeds_dir']}/` (`SEEDS.md`, `seeds_manifest.json`, "
-                    f"`inherited_seeds.template.json`)."
-                )
-                lines.append(
-                    "You MUST inherit and compose EVERY passing upstream block winner below into the "
-                    "layer implementation — NEVER discard them by restarting from raw `reference.py`:"
-                )
-                for s in block_seeds:
+                if mandatory:
                     lines.append(
-                        f"- `{s['name']}` (source=`{s['source']}`, submission_id=`{s['submission_id']}`, "
-                        f"all_geomean={s.get('all_geomean', 'unknown')})"
+                        f"MANDATORY BLOCK-SEED INHERITANCE (`gates.require_layer_seed_inheritance=true`): "
+                        f"staged under `{self.driver['seeds_dir']}/` (`SEEDS.md`, `seeds_manifest.json`, "
+                        f"`inherited_seeds.template.json`)."
                     )
-                lines.append(
-                    "Copy `inherited_seeds.template.json` to `inherited_seeds.json` (in your submission "
-                    "root or cell root; NEVER hand-type `submission_id` hashes) and set `status` to "
-                    "`'inherited'`, `'superseded'`, or `'rejected'` (non-empty `reason` required for "
-                    "`'superseded'` / `'rejected'`)."
-                )
-            append_dynamic_guidance(
-                self.agent_dir,
-                "Mandatory Block-Seed Inheritance & Forward-Compute-Only Scope",
-                "\n".join(lines),
+                    lines.append(
+                        "You MUST inherit and compose EVERY passing upstream block winner below into the "
+                        "layer implementation — NEVER discard them by restarting from raw `reference.py`:"
+                    )
+                else:
+                    lines.append(
+                        f"ALL passing upstream block results are mounted read-only under "
+                        f"`{self.driver['seeds_dir']}/` (index: `SEEDS.md`, `seeds_manifest.json`)."
+                    )
+                    lines.append(
+                        "Inspect the mounted block results below, select and compose the fastest compatible "
+                        "block kernels as your layer starting point (never throw away verified block wins by "
+                        "starting blindly from raw `reference.py`), and build cross-block / collective fusion on top:"
+                    )
+                for entry in manifest_entries:
+                    if not entry["is_block_seed"]:
+                        continue
+                    lines.append(
+                        f"- `{entry['name']}/` (source=`{entry['source']}`, "
+                        f"best submission_id=`{entry['submission_id']}`, "
+                        f"all_geomean={entry.get('all_geomean', 'unknown')})"
+                    )
+                    for sc in entry.get("candidates") or []:
+                        msg_part = f" — {sc['msg']}" if sc["msg"] else ""
+                        lines.append(
+                            f"  - rank #{sc['rank']} `{sc['rel_dir']}/` "
+                            f"(geomean={sc['all_geomean']}, id=`{sc['submission_id']}`){msg_part}"
+                        )
+                if mandatory:
+                    lines.append(
+                        "Copy `inherited_seeds.template.json` to `inherited_seeds.json` (in your submission "
+                        "root or cell root; NEVER hand-type `submission_id` hashes) and set `status` to "
+                        "`'inherited'`, `'superseded'`, or `'rejected'` (non-empty `reason` required for "
+                        "`'superseded'` / `'rejected'`)."
+                    )
+            heading = (
+                "Mandatory Block-Seed Inheritance & Forward-Compute-Only Scope"
+                if mandatory
+                else "Upstream Block Results & Forward-Compute-Only Scope"
             )
+            append_dynamic_guidance(self.agent_dir, heading, "\n".join(lines))
 
     def launcher_alive(self):
         return self.launcher is not None and self.launcher.poll() is None
@@ -776,15 +860,34 @@ class Campaign:
             shutil.rmtree(old, ignore_errors=True)
 
     def note_exit(self, now):
-        """Record a finished launch once; a clean exit shorter than idle_exit_s is an idle exit."""
+        """Record a finished launch once: track clean idle exits and fast non-zero crashes."""
         if self.launcher is None or self.launcher.poll() is None or self.noted_pid == self.launcher.pid:
             return
         self.noted_pid = self.launcher.pid
-        if self.launcher.returncode == 0 and now - self.launched_at < self.driver["idle_exit_s"]:
+        rc = self.launcher.returncode
+        self.last_exit_code = rc
+        elapsed = now - self.launched_at
+        if rc == 0 and elapsed < self.driver["idle_exit_s"]:
             self.idle_ends.append(now)
+        elif rc != 0 and elapsed < float(self.driver.get("fast_crash_s", 300)):
+            self.crash_ends.append((now, rc))
 
     def idle_exits(self, now):
         return sum(1 for t in self.idle_ends if now - t <= self.driver["fast_window_s"])
+
+    def fast_crashes(self, now):
+        return sum(1 for t, _ in self.crash_ends if now - t <= self.driver["fast_window_s"])
+
+    def _tail_run_log(self, max_lines: int = 25, max_chars: int = 2000) -> str:
+        log_path = self.root / "run.log"
+        if not log_path.is_file():
+            return ""
+        try:
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return ""
+        tail = "\n".join(line for line in lines[-max_lines:] if line.strip())
+        return tail[-max_chars:]
 
     def result_passes(self):
         if self.driver["finish_on"] != "result":
@@ -805,6 +908,15 @@ class Campaign:
 
     def last_commit_time(self):
         started = self.started_at()
+        result_cfg = self.driver.get("result") or {}
+        if result_cfg.get("kind") == "hiker_ledger":
+            from .hiker.ledger import hiker_progress
+
+            run_dir = self.root / result_cfg.get("run_dir", "hiker-run")
+            prog = hiker_progress(run_dir, self.contract["task_id"])
+            self._last_hiker_progress = prog
+            ts = float(prog.get("last_progress_ts") or 0.0)
+            return max(started, ts)
         if not (self.root / ".git").exists():
             return started
         try:
@@ -898,12 +1010,16 @@ class Campaign:
             if last_commit > started and (now - last_commit) <= momentum_s:
                 step_s = float(self.driver["extend_step_hours"]) * 3600.0
                 new_deadline = min(max_deadline, max(deadline, now) + step_s)
-                return "extend", {
+                detail = {
                     "trigger": "commit_momentum",
                     "from_deadline": int(deadline),
                     "to_deadline": int(new_deadline),
                     "last_commit_age_s": round(now - last_commit, 1),
                 }
+                if self._last_hiker_progress:
+                    detail["hiker_best_score"] = self._last_hiker_progress.get("best_score")
+                    detail["hiker_n_passing"] = self._last_hiker_progress.get("n_passing")
+                return "extend", detail
 
         # Plateau early-stop when no new commits land for plateau_minutes after min_hours
         plateau_s = float(self.driver.get("plateau_minutes", 0.0)) * 60.0
@@ -917,11 +1033,15 @@ class Campaign:
                 and (now - dec_mtime) < plateau_s
             )
             if idle_commit_s >= plateau_s and not recent_continue:
-                return "plateau", {
+                detail = {
                     "trigger": "plateau",
                     "elapsed_s": round(elapsed, 1),
                     "idle_commit_minutes": round(idle_commit_s / 60.0, 2),
                 }
+                if self._last_hiker_progress:
+                    detail["hiker_best_score"] = self._last_hiker_progress.get("best_score")
+                    detail["hiker_n_passing"] = self._last_hiker_progress.get("n_passing")
+                return "plateau", detail
         return None, None
 
     def supervise(self):
@@ -969,8 +1089,21 @@ class Campaign:
                 rounds_gained=self.rounds_gained(now) if alive else 0,
                 idle_exits=self.idle_exits(now),
                 result_ok=fresh_exit and self.result_passes(),
+                fast_crashes=self.fast_crashes(now),
             )
             action = decide(watch, self.driver, can_probe)
+            if action == "crash_stop":
+                codes = [rc for t, rc in self.crash_ends if now - t <= self.driver["fast_window_s"]]
+                tail = self._tail_run_log()
+                msg = (
+                    f"cell launcher crashed {watch.fast_crashes} times under "
+                    f"{self.driver.get('fast_crash_s', 300)}s (exit codes: {codes}); circuit breaker tripped"
+                )
+                if tail:
+                    msg += f"\n--- run.log tail ---\n{tail}"
+                self.crash_reason = msg
+                self.log(msg)
+                return "crashed"
             if action == "finish":
                 if watch.result_ok:
                     self.log("the result check passes after the agent exited; supervisor finished")
@@ -1050,9 +1183,12 @@ class Campaign:
         logs = [file_ref(p) for p in (self.root / "supervise.log", self.root / "run.log") if p.exists()]
         collected = None if outcome == "cancelled" else self.collect()
         if collected is None:
-            reason = "stage cancelled" if outcome == "cancelled" else (
-                "the cell produced no judged candidate that passed correctness"
-            )
+            if outcome == "cancelled":
+                reason = "stage cancelled"
+            elif outcome == "crashed" and self.crash_reason:
+                reason = self.crash_reason
+            else:
+                reason = "the cell produced no judged candidate that passed correctness"
             out.update(status="failed", reason=reason, artifacts=logs or [file_ref(self.root / ".deadline")])
             return out
         out.update(status="ok", **collected)

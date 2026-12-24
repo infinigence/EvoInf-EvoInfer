@@ -64,10 +64,10 @@ DEFAULT_GATES = {
     # When true, the baseline stage must include a passing baseline_smoke receipt proving
     # the unmodified baseline passes frozen parity/verifier contracts before tuning begins.
     "require_baseline_smoke": False,
-    # When true (default), the layer stage MUST inherit every passing upstream block.* winner
-    # from request.seeds and record explicit inherited_seeds provenance (never silently drop
-    # winning block kernels by restarting from unoptimized reference code).
-    "require_layer_seed_inheritance": True,
+    # Layer cells mount all passing upstream block results and receive fixed starting-point
+    # guidance in ADDITIONAL.md / round.md; set true only if you additionally want an explicit
+    # inherited_seeds.json audit receipt gate.
+    "require_layer_seed_inheritance": False,
     "repeats": 3,
 }
 SPEED_METRICS = ("throughput", "tpot", "round_ms")
@@ -118,7 +118,7 @@ def normalize_gates(gates):
         raise ValueError(f"cv_method must be one of {CV_METHODS}")
     if not isinstance(gates.get("require_baseline_smoke", False), bool):
         raise ValueError("require_baseline_smoke must be a boolean")
-    if not isinstance(gates.get("require_layer_seed_inheritance", True), bool):
+    if not isinstance(gates.get("require_layer_seed_inheritance", False), bool):
         raise ValueError("require_layer_seed_inheritance must be a boolean")
     for k, v in gates.items():
         if k in (

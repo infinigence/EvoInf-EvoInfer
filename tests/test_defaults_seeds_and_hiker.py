@@ -189,7 +189,8 @@ class V9DefaultsAndContractHardeningTests(unittest.TestCase):
             p = Path(tmp) / "campaign.json"
             p.write_text(json.dumps(demo_config()))
             cfg = load_config(p)
-            self.assertTrue(cfg["gates"]["require_layer_seed_inheritance"])
+            # Default: mount all block results into ADDITIONAL.md without mandatory JSON paperwork.
+            self.assertFalse(cfg["gates"]["require_layer_seed_inheritance"])
 
         seeds = [
             {

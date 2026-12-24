@@ -80,9 +80,8 @@ your installed `KernelWiki`, `ncu-report-skill`, and `iket-profiling` skills:
    ```
 
 ## Workspace Hygiene & Network
-- Keep `submit/` strictly limited to deliverable kernel sources (`kernel.py`, helpers, `solution.json`,
-  and `inherited_seeds.json` for `layer` cells). Put profiling outputs in `../state/profiles/` and
-  diagnostic/A-B scripts in `../state/tools/`.
+- Keep `submit/` strictly limited to deliverable kernel sources (`kernel.py`, helpers, and `solution.json`).
+  Put profiling outputs in `../state/profiles/` and diagnostic/A-B scripts in `../state/tools/`.
 - Evaluation runs offline with no outbound network access; all dependencies must be pre-installed in the eval image.
 """
 
@@ -364,8 +363,18 @@ def _default_staged_campaign(dest: Path, skills_root: Path, optimizer_kind: str 
                     "block": 2.0,
                     "layer": 2.0,
                 },
-                "finish_on": "deadline",
+                "min_hours": 1.0,
+                "max_hours": {
+                    "block": 6.0,
+                    "layer": 6.0,
+                },
+                "extend_step_hours": 2.0,
+                "momentum_minutes": 45.0,
+                "plateau_minutes": 90.0,
+                "finish_on": "adaptive",
                 "idle_exit_s": 120,
+                "fast_crash_s": 300,
+                "max_fast_crashes": 3,
                 "setup_seconds": 1800,
                 "driver_pattern": "hiker.cli.main run",
             },
