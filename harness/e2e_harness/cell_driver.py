@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .task_contract import SEEDS_DIR, task_md_problems
+from .task_contract import DEFAULT_DEVICE_SECTIONS, SEEDS_DIR, doc_section_problems, task_md_problems
 
 DEFAULT_TASK_SECTIONS = [
     "Objective",
@@ -59,9 +59,10 @@ def normalize_cell(cfg, root, result_kinds):
     cell = cfg.setdefault("cell", {})
     preflight = cell.setdefault("preflight", {})
     preflight.setdefault("task_sections", list(DEFAULT_TASK_SECTIONS))
+    preflight.setdefault("required_device_sections", list(DEFAULT_DEVICE_SECTIONS))
     preflight.setdefault("forbidden_patterns", [])
     preflight.setdefault("required_skills", [])
-    for key in ("task_sections", "forbidden_patterns", "required_skills"):
+    for key in ("task_sections", "required_device_sections", "forbidden_patterns", "required_skills"):
         value = preflight[key]
         if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
             raise ValueError(f"cell.preflight.{key} must be a list of non-empty strings")
@@ -74,6 +75,33 @@ def normalize_cell(cfg, root, result_kinds):
             f"cell.preflight.required_skills {missing} are not configured in skills.cell; "
             "every tuning cell must receive them"
         )
+    dev_doc = cell.get("device_doc")
+    if isinstance(dev_doc, dict):
+        if not dev_doc or not set(dev_doc) <= {*CELL_STAGES, "default"}:
+            raise ValueError("cell.device_doc maps block/layer/route/default to DEVICE.md files")
+        cell["device_doc"] = {
+            k: str(_existing(root, v, f"cell.device_doc.{k}")) for k, v in dev_doc.items()
+        }
+    elif dev_doc:
+        cell["device_doc"] = str(_existing(root, dev_doc, "cell.device_doc"))
+
+    add_doc = cell.get("additional_doc")
+    if isinstance(add_doc, dict):
+        for k in add_doc:
+            valid_key = (
+                k in (*CELL_STAGES, "default")
+                or k.startswith(("block:", "layer:", "route:"))
+            )
+            if not valid_key:
+                raise ValueError(
+                    "cell.additional_doc keys must be default, block/layer/route, or block:<id>/layer:<id>/route:<id>"
+                )
+        cell["additional_doc"] = {
+            k: str(_existing(root, v, f"cell.additional_doc.{k}")) for k, v in add_doc.items()
+        }
+    elif add_doc:
+        cell["additional_doc"] = str(_existing(root, add_doc, "cell.additional_doc"))
+
     template = cell.get("agents_template")
     if isinstance(template, dict):
         if not template or not set(template) <= {*CELL_STAGES, "default"}:
@@ -83,10 +111,10 @@ def normalize_cell(cfg, root, result_kinds):
         }
     elif template:
         cell["agents_template"] = str(_existing(root, template, "cell.agents_template"))
-    if not cell.get("agents_template") and cfg.get("workflow", "staged") != "autonomous":
+    if not cell.get("device_doc") and not cell.get("agents_template") and cfg.get("workflow", "staged") != "autonomous":
         raise ValueError(
-            "cell.agents_template is required: the experiment's AGENTS.md template "
-            "(GPU runner, profilers, agents, network) rendered per task"
+            "cell.device_doc or cell.agents_template is required: provide a static DEVICE.md "
+            "(GPU runner, profilers, mounts, network) or a legacy AGENTS.md template"
         )
     links = cell.get("skill_links", [])
     if not isinstance(links, list) or not all(
@@ -271,10 +299,22 @@ def preflight_cell(cell, preflight):
         problems.append("cell has no TASK.md")
     else:
         problems += task_md_problems(task.read_text(), preflight.get("task_sections", []))
+    device_md = cell / "DEVICE.md"
+    if device_md.is_file() or preflight.get("require_device_doc"):
+        if not device_md.is_file() or not device_md.read_text().strip():
+            problems.append("cell has no non-empty DEVICE.md")
+        else:
+            dev_sections = preflight.get("required_device_sections", list(DEFAULT_DEVICE_SECTIONS))
+            problems += doc_section_problems(device_md.read_text(), dev_sections, filename="DEVICE.md")
     staged = cell / ".e2etool-skills"
     for name in preflight.get("required_skills", []):
-        if not (staged / name).is_dir():
+        sdir = staged / name
+        if not sdir.is_dir():
             problems.append(f"required skill {name} is not staged in .e2etool-skills/")
+        else:
+            files = [p for p in sdir.rglob("*") if p.is_file() and p.stat().st_size > 0]
+            if not files:
+                problems.append(f"required skill {name} is an empty directory (uninitialized submodule?)")
     patterns = [re.compile(p, re.IGNORECASE) for p in preflight.get("forbidden_patterns", [])]
     for doc in sorted([*cell.glob("*.md"), *(cell / "repo").glob("*.md")]):
         text = doc.read_text(errors="replace")
@@ -303,11 +343,31 @@ def link_skills(cell, links):
                 link.symlink_to(skill.resolve())
 
 
-def append_agents_block(cell, heading, body):
-    """Add one section to AGENTS.md exactly once, however often the cell is relaunched."""
-    agents = Path(cell) / "AGENTS.md"
-    text = agents.read_text() if agents.exists() else ""
+def append_doc_block(cell, filename, heading, body):
+    """Add one section to ``filename`` exactly once, however often the cell is relaunched."""
+    doc = Path(cell) / filename
+    text = doc.read_text() if doc.exists() else ""
     if f"\n## {heading}\n" in f"\n{text}":
         return
-    with agents.open("a") as f:
-        f.write(f"\n\n## {heading}\n\n{body.strip()}\n")
+    prefix = "\n\n" if text and not text.endswith("\n\n") else ("" if text.endswith("\n\n") else "")
+    if text and text.endswith("\n") and not text.endswith("\n\n"):
+        prefix = "\n"
+    with doc.open("a") as f:
+        f.write(f"{prefix}## {heading}\n\n{body.strip()}\n")
+
+
+def append_additional_block(cell, heading, body):
+    """Add one dynamic section to ADDITIONAL.md exactly once."""
+    append_doc_block(cell, "ADDITIONAL.md", heading, body)
+
+
+def append_agents_block(cell, heading, body):
+    """Add one section to AGENTS.md exactly once, however often the cell is relaunched."""
+    append_doc_block(cell, "AGENTS.md", heading, body)
+
+
+def append_dynamic_guidance(cell, heading, body):
+    """Append dynamic controller guidance to ADDITIONAL.md (and legacy AGENTS.md when DEVICE.md is absent)."""
+    append_additional_block(cell, heading, body)
+    if not (Path(cell) / "DEVICE.md").is_file():
+        append_agents_block(cell, heading, body)

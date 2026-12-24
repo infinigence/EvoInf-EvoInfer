@@ -8,7 +8,7 @@ import re
 import shutil
 from pathlib import Path
 
-from .cell_driver import append_agents_block
+from .cell_driver import append_dynamic_guidance
 
 
 def install_cell_skills(manifest_path, cell, visible_root):
@@ -79,7 +79,7 @@ def install_cell_skills(manifest_path, cell, visible_root):
         for e in installed
     ]
     (target / "INDEX.md").write_text("\n".join(index) + "\n")
-    append_agents_block(
+    append_dynamic_guidance(
         cell,
         "Campaign skills",
         f"Read {visible_root}/.e2etool-skills/INDEX.md before executing this task. "

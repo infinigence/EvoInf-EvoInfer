@@ -14,6 +14,108 @@ from .config import write_json
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+HIKER_DEVICE_DOC = """# Device, Runtime, and Profiling Handbook (`DEVICE.md`)
+
+> Static hardware, EvoKernel GPU execution, and profiling manual shared across all tuning cells
+> on this deployment. Operator-specific contracts live in `TASK.md`; task-specific profiling focus,
+> attempt topics, and dynamic controller feedback live in `ADDITIONAL.md`.
+
+## Environment & Mounts
+- **Container isolation**: Your coding-agent container has **no GPU** (`--network none` in eval containers).
+  Offline compilation (CuTe-DSL, Triton AST, Python syntax checks) runs directly in your container without a GPU lease.
+- **Read-only assets**: Model checkpoints and captured steady-state tensors are mounted read-only at
+  `/sol-execbench` (and any configured read-only asset paths). **Never copy weights or multi-GB dumps**
+  into `submit/` or the task directory.
+- **Runtime stack**: Replace this line with your exact eval container image & library versions
+  (e.g. PyTorch, CUDA, CuTe-DSL, Triton, FlashInfer, SGLang/vLLM).
+
+## GPU Execution via EvoKernel (`hiker`)
+All GPU execution goes through EvoKernel's GPU daemon (`hiker-gpud`):
+
+- **Profiling / microbenchmarks**:
+  ```bash
+  hiker gpu-run -o "$PWD/../state/logs/<name>.log" --timeout 1800 python3 "$PWD/../state/tools/bench.py"
+  ```
+  - Always pass `-o` with an absolute path under the task directory (`$PWD/../state/logs/...`).
+  - **NEVER** put `--` before the command in `hiker gpu-run`.
+  - Match multi-GPU tasks with `--gpus N` when running collective `layer` diagnostics.
+- **Fast iteration (quick workload subset)**:
+  ```bash
+  hiker selftest --quick --timeout 1800
+  ```
+- **Full correctness & speed verification**:
+  ```bash
+  hiker selftest --full --timeout 3000
+  ```
+- **Official submission & status**:
+  ```bash
+  hiker submit -m "concise summary of optimization and measured gain"
+  hiker status
+  ```
+- **Exit codes & timeouts**: Exit code `124` indicates command timeout; exit code `137` (`SIGKILL`)
+  indicates OOM or hard wall-cap kill. Leave at least 5 minutes before a round's cap to wrap up.
+
+## Profiling with NCU, IKET, and Nsight Systems
+Always profile representative wide and narrow workloads **before** rewriting a kernel, and consult
+your installed `KernelWiki`, `ncu-report-skill`, and `iket-profiling` skills:
+
+1. **Nsight Compute (`ncu`) — kernel-level roofline, stalls, occupancy, registers, TMEM/SMEM**:
+   ```bash
+   hiker gpu-run -o "$PWD/../state/logs/ncu.log" --timeout 1800 \\
+     ncu --set full --target-processes all -o "$PWD/../state/profiles/kernel" \\
+     python3 "$PWD/../state/tools/profile_target.py"
+   ```
+   Summarize key metrics (SOL Compute/Memory %, achieved occupancy, warp stall reasons, register spills,
+   L2 hit rate) into `../state/profiles/ncu_summary.md` and delete raw multi-GB `.ncu-rep` blobs once read.
+2. **IKET (`run-iket`) — fine-grained warp/instruction stall breakdown** (when available in your eval image):
+   ```bash
+   hiker gpu-run -o "$PWD/../state/logs/iket.log" --timeout 1800 \\
+     run-iket --out "$PWD/../state/profiles/iket" -- python3 "$PWD/../state/tools/profile_target.py"
+   ```
+3. **Nsight Systems (`nsys`) — end-to-end CUDA-graph timeline, launch gaps, and collective overlap**:
+   ```bash
+   hiker gpu-run -o "$PWD/../state/logs/nsys.log" --timeout 1800 \\
+     nsys profile --trace=cuda,nvtx -o "$PWD/../state/profiles/timeline" \\
+     python3 "$PWD/../state/tools/profile_target.py"
+   ```
+
+## Workspace Hygiene & Network
+- Keep `submit/` strictly limited to deliverable kernel sources (`kernel.py`, helpers, `solution.json`,
+  and `inherited_seeds.json` for `layer` cells). Put profiling outputs in `../state/profiles/` and
+  diagnostic/A-B scripts in `../state/tools/`.
+- Evaluation runs offline with no outbound network access; all dependencies must be pre-installed in the eval image.
+"""
+
+GENERIC_DEVICE_DOC = """# Device, Runtime, and Profiling Handbook (`DEVICE.md`)
+
+## Environment & Mounts
+- Describe your target hardware architecture (e.g. GPU model, SM/CU count, HBM bandwidth, SRAM/TMEM limits).
+- Describe your container/runtime stack and read-only checkpoint/capture mounts (never copy weights).
+
+## GPU Execution
+- Describe how to lease exclusive devices, run the frozen evaluator, and submit candidates.
+
+## Profiling
+- Document your site's `ncu` / `nsys` / vendor profiler commands and output cleanup rules.
+- Always profile representative wide and narrow workloads before writing kernel changes.
+
+## Network
+- Evaluation runs offline; keep all dependencies local to the runtime environment.
+"""
+
+DEFAULT_ADDITIONAL_DOC = """# Additional Tuning Guidance (`ADDITIONAL.md`)
+
+> Optional site/user tuning hints merged into every cell's `ADDITIONAL.md` alongside task-level
+> profiling focus, attempt topics, and dynamic controller feedback (such as mandatory `layer` seed
+> inheritance and stage review guidance). Edit freely between rounds without invalidating the
+> frozen `TASK.md` contract.
+
+## Tuning Strategy Hints
+- Start by reading `TASK.md`, `DEVICE.md`, and `ADDITIONAL.md` completely.
+- Profile baseline kernels first to separate memory-bound, compute-bound, and launch-overhead bottlenecks.
+- Prioritize high-ROI cross-operator fusions and layout-preserving kernel rewrites over micro-tweaks.
+"""
+
 AGENTS_TEMPLATE = """# Cell Operating Rules — {{task_id}}
 
 ## Environment & Mounts
@@ -78,12 +180,13 @@ exit 2
 """
 
 HIKER_RUN_YAML_TEMPLATE = """# Hiker cell run template rendered by `python3 -m e2e_harness.hiker.cell` on every (re)start.
-# {task}, {budget}, and {gpus_list} are populated automatically by the cell launcher.
+# {task}, {budget}, {gpus_list}, {flow_dir}, and {seed_eval} are populated automatically by the cell launcher.
 select:
   operators: [{task}]
   budget: {budget}
 flow:
   name: ralph_loop
+  dir: {flow_dir}
   max_round_secs: 3600
   min_round_secs: 300
   max_idle: 4
@@ -96,11 +199,13 @@ flow:
     - name: worker
       model: your-kernel-agent-model
 parallel: {tasks: 1, evals: 1}
-gate: {eps: 0.01, max_dead_ops: 3}
+gate: {eps: 0.005, max_dead_ops: 3}
 gpu: {policy: LEAST_OCCUPIED, gpus: {gpus_list}}
-submit: {max_submissions: 60, min_interval_seconds: 120}
+submit: {max_submissions: 100, min_interval_seconds: 120}
 eval: {abab: false, per_workload_timeout: 2400}
-seed_eval: true
+# Automatically set to false when ops/<task>/timings.csv already covers every workload
+# (skips prepare_baseline and enables zero-patch single-GPU runs against upstream EvoKernel).
+seed_eval: {seed_eval}
 eval_timeout: 3000
 drain_timeout: 1800
 memory_sharing: off
@@ -179,13 +284,17 @@ directory**, never inside the `EvoInf-EvoInfer` repository.
      --out ./quality
    ```
 
-6. **`agents/AGENTS.md.in`** (for `staged` workflow) — Cell operating rules template:
-   - Customize site environment/mount/profiler notes while keeping all `{{slot}}` placeholders intact.
+6. **`docs/DEVICE.md`** & **`docs/ADDITIONAL.md`** (for `staged` workflow) — Three-document cell setup:
+   - `TASK.md`: frozen operator/layer contract generated per task by `r0.capture`.
+   - `docs/DEVICE.md`: static hardware, container runtime, GPU execution (`hiker gpu-run`), and
+     `ncu` / `run-iket` / `nsys` profiling handbook (customize for your target hardware).
+   - `docs/ADDITIONAL.md`: optional user tuning hints merged into every cell's `ADDITIONAL.md`
+     alongside task-level `profile_focus`/`attempt_topics` and dynamic controller feedback.
 
 ## 2. Validate & Run the Flow (on the GPU Host)
 
 ```bash
-# 1. Validate campaign config, executables, and AGENTS.md template slots
+# 1. Validate campaign config, executables, DEVICE.md/ADDITIONAL.md, and EvoKernel capabilities
 python3 {harness_run} check campaign.json
 
 # 2. Validate accept-site.json, perf prompt pool, quality cases, and judge executable
@@ -217,10 +326,12 @@ def _default_staged_campaign(dest: Path, skills_root: Path, optimizer_kind: str 
             "registration_paths": ["ops/"],
         }
         cell = {
-            "agents_template": "agents/AGENTS.md.in",
+            "device_doc": "docs/DEVICE.md",
+            "additional_doc": {"default": "docs/ADDITIONAL.md"},
             "preflight": {
                 "forbidden_patterns": [],
                 "required_skills": ["hiker-e2e"],
+                "required_device_sections": ["Environment", "GPU", "Profiling"],
             },
             "driver": {
                 "agent_dir": "hiker-run/e2e",
@@ -276,8 +387,12 @@ def _default_staged_campaign(dest: Path, skills_root: Path, optimizer_kind: str 
             "managed_devices": False,
         }
         cell = {
-            "agents_template": "agents/AGENTS.md.in",
-            "preflight": {"forbidden_patterns": []},
+            "device_doc": "docs/DEVICE.md",
+            "additional_doc": {"default": "docs/ADDITIONAL.md"},
+            "preflight": {
+                "forbidden_patterns": [],
+                "required_device_sections": ["Environment", "GPU", "Profiling"],
+            },
         }
         cell_skills = [
             {"id": "kernel-task-tuning", "path": str(skills_root / "kernel-task-tuning")},
@@ -636,10 +751,13 @@ def scaffold_experiment(
         created.append(str(spath))
 
     if workflow == "staged":
-        (dest / "agents").mkdir(parents=True, exist_ok=True)
-        agents_path = dest / "agents" / "AGENTS.md.in"
-        agents_path.write_text(AGENTS_TEMPLATE)
-        created.append(str(agents_path))
+        (dest / "docs").mkdir(parents=True, exist_ok=True)
+        device_path = dest / "docs" / "DEVICE.md"
+        device_path.write_text(HIKER_DEVICE_DOC if optimizer_kind == "hiker" else GENERIC_DEVICE_DOC)
+        created.append(str(device_path))
+        additional_path = dest / "docs" / "ADDITIONAL.md"
+        additional_path.write_text(DEFAULT_ADDITIONAL_DOC)
+        created.append(str(additional_path))
         if optimizer_kind == "hiker":
             (dest / "hiker").mkdir(parents=True, exist_ok=True)
             run_yaml_path = dest / "hiker" / "run.yaml.in"

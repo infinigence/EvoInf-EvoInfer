@@ -14,7 +14,7 @@ from .cell_driver import CELL_STAGES
 from .cell_skills import install_cell_skills
 from .config import digest, write_json
 from .evidence import file_hash
-from .task_contract import SEEDS_DIR, agents_template, pct, render_agents
+from .task_contract import SEEDS_DIR, agents_template, device_doc, pct, render_additional_md, render_agents
 
 # CPU fixture profile: the dense FFN is below the 5% threshold and is tuned inside the layer.
 FIXTURE_BLOCKS = {
@@ -558,23 +558,38 @@ def fixture_block_task(contract, key, req, folder, cases, ref):
         f"# {tid}\n\n" + "\n\n".join(f"## {h}\n\n{b}" for h, b in sections.items()) + "\n"
     )
     contract["task_md"] = ref(task_md)
-    slots = {
-        "task_id": tid,
-        "environment": "CPU fixture image.",
-        "mounts": "CPU fixture mounts.",
-        "gpu_lease": "one whole, exclusive GPU",
-        "bench_command": f"bash scripts/bench_kernel.sh {tid} solution/kernel.py",
-        "profile_focus": "Profile the widest and narrowest fixture cases.",
-        "attempt_topics": "e.g. fixture, measurement",
-        "keep_threshold": pct(FIXTURE_KEEP),
-        "network": "No network in the CPU fixture.",
-        "workload_provenance": "CPU fixture rows.",
-    }
-    agents = folder / f"{tid}-AGENTS.md"
     stage = "block" if key.startswith("block:") else ("layer" if is_layer_key(key) else "route")
-    agents.write_text(render_agents(agents_template(req["config"], stage).read_text(), slots))
-    contract["agents_md"] = ref(agents)
-    contract["agents_slots"] = slots
+    cell_cfg = req["config"].get("cell") or {}
+    if device_doc(req["config"], stage) is not None and not cell_cfg.get("agents_template"):
+        add_slots = {
+            "task_id": tid,
+            "profile_focus": "Profile the widest and narrowest fixture cases.",
+            "attempt_topics": "fixture, measurement",
+            "workload_provenance": "CPU fixture rows.",
+            "keep_threshold": pct(FIXTURE_KEEP),
+            "bench_command": f"bash scripts/bench_kernel.sh {tid} solution/kernel.py",
+        }
+        add_md = folder / f"{tid}-ADDITIONAL.md"
+        add_md.write_text(render_additional_md(**add_slots))
+        contract["additional_md"] = ref(add_md)
+        contract["additional_slots"] = add_slots
+    else:
+        slots = {
+            "task_id": tid,
+            "environment": "CPU fixture image.",
+            "mounts": "CPU fixture mounts.",
+            "gpu_lease": "one whole, exclusive GPU",
+            "bench_command": f"bash scripts/bench_kernel.sh {tid} solution/kernel.py",
+            "profile_focus": "Profile the widest and narrowest fixture cases.",
+            "attempt_topics": "e.g. fixture, measurement",
+            "keep_threshold": pct(FIXTURE_KEEP),
+            "network": "No network in the CPU fixture.",
+            "workload_provenance": "CPU fixture rows.",
+        }
+        agents = folder / f"{tid}-AGENTS.md"
+        agents.write_text(render_agents(agents_template(req["config"], stage).read_text(), slots))
+        contract["agents_md"] = ref(agents)
+        contract["agents_slots"] = slots
 
 
 def demo_config():

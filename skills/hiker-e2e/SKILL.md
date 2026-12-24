@@ -54,9 +54,10 @@ Register each task under `<optimizer>/ops/<Category>/<name>/` (for example, `E2E
 
 | File | Role |
 |---|---|
-| `definition.json` | Task metadata: `name`, `axes`, `inputs`/`outputs` matching engine dtypes/layouts, `"gpus": N` for multi-GPU tasks, and `description` pointing agents to `TASK.md`. |
-| `reference.py` | `run(...)` executing the serving engine's **actual quantized code path** on one rank (or full rank group for `layer`). Serves as both timing baseline and correctness reference. Never substitute a slow dequantized Python loop. |
-| `workload.jsonl` | One JSON record per workload (`uuid`, `axes`, `inputs`, `tolerance: {}`, and `e2e` payload with real steady-state inputs across >= 3 distinct layers). |
+| `definition.json` | Minimal task metadata: `name`, `description` pointing agents to `TASK.md`, plus `"gpus": N` for multi-GPU tasks. |
+| `reference.py` | Top-level `def run(...)` seed starting point (either executing the serving engine's quantized code path or providing a clean interface skeleton when `eval.py` loads the trusted engine reference privately from read-only `bench_assets`). Never substitute a slow dequantized Python loop as timing reference. |
+| `workload.jsonl` | One JSON record per workload (`uuid`, `axes`, and `e2e` payload with real steady-state inputs across >= 3 distinct layers). |
+| `timings.csv` | Pre-recorded `workload,baseline_ms,sol_ms` populated from `r0.capture`'s 2x baseline calibration runs. Having complete `timings.csv` eliminates `baseline.py`, allows `seed_eval: false` (skipping `prepare_baseline()`), and enables zero-patch single-GPU runs on upstream EvoKernel. |
 | `eval.py` | Self-contained bundled evaluator (never hand-edited after bundling). |
 
 ### Mandatory Task Module Rules
@@ -129,8 +130,21 @@ Validate on a leased GPU inside the evaluation image before freezing:
 
 ## 3. Tuning Cells (`block.*` and `layer`)
 
-- The cell launcher (`python3 -m e2e_harness.hiker.cell`) renders the optimizer run config,
-  ensures `<optimizer>/runs` exists (as required by read-only repo overlays), stages frozen cell
+- **Three-document cell architecture & run-local `flow/`**: Each cell receives three clean,
+  decoupled documents under `hiker-run/e2e/`:
+  1. `TASK.md` — frozen operator/layer contract (workloads, scoring, precision gate, binding rules);
+  2. `DEVICE.md` — static hardware, container runtime, `hiker gpu-run` commands, and NCU/IKET/nsys
+     profiling handbook (`campaign.json -> cell.device_doc`);
+  3. `ADDITIONAL.md` — task-level `profile_focus`/`attempt_topics`, optional user hints
+     (`cell.additional_doc` / live `additional_override.md`), and controller-appended blocks
+     (layer seed inheritance, review feedback, semantic mode).
+  The cell launcher (`python3 -m e2e_harness.hiker.cell`) generates a run-local
+  `hiker-run/flow/{flow.py, prompts/round.md}` (`flow.dir: flow`, zero EvoKernel core edits)
+  that binds all three documents into every round prompt, pre-seeds `state/attempts/SKILL.md`
+  from `attempt_topics`, auto-disables `seed_eval` when `timings.csv` covers every workload,
+  verifies all staged and EvoKernel skills are non-empty (catching uninitialized git submodules),
+  checks required EvoKernel patch capabilities (`gpus > 1`, `HIKER_EXTRA_RO_MOUNTS`,
+  `HIKER_CONTAINER_USER`) before launch, ensures `<optimizer>/runs` exists, stages frozen cell
   skills into `hiker-run/.agent-home/claude/skills/`, and—when `--seeds-manifest {seeds_manifest}`
   is passed—stages every passing upstream `block.*` winner into
   `hiker-run/.agent-home/claude/e2etool-seeds/` alongside an `e2etool-layer-seeds` skill inside

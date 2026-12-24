@@ -35,7 +35,8 @@ class ScaffoldAndExternalConfigTests(unittest.TestCase):
                 "campaign.json",
                 "accept-site.json",
                 "judge.json",
-                "agents/AGENTS.md.in",
+                "docs/DEVICE.md",
+                "docs/ADDITIONAL.md",
                 "hiker/run.yaml.in",
                 "hiker/secrets.env",
                 "scripts/run_agent.sh",
@@ -50,6 +51,13 @@ class ScaffoldAndExternalConfigTests(unittest.TestCase):
             self.assertTrue(cfg["optimizer"]["managed_devices"])
             self.assertEqual(cfg["optimizer"]["registration_paths"], ["ops/"])
             self.assertEqual(cfg["cell"]["driver"]["result"]["kind"], "hiker_ledger")
+            self.assertEqual(cfg["cell"]["device_doc"], str((dest / "docs" / "DEVICE.md").resolve()))
+            self.assertIn("default", cfg["cell"]["additional_doc"])
+            dev_text = (dest / "docs" / "DEVICE.md").read_text()
+            self.assertIn("## Profiling", dev_text)
+            self.assertIn("hiker gpu-run", dev_text)
+            self.assertIn("ncu", dev_text)
+            self.assertIn("run-iket", dev_text)
             self.assertIn("hiker-e2e", [s["id"] for s in cfg["skills"]["cell"]])
             self.assertEqual((dest / "hiker" / "secrets.env").stat().st_mode & 0o777, 0o600)
             self.assertFalse(cfg["budget"]["serving_opt_enabled"])
