@@ -329,6 +329,11 @@ def load_config(path):
     backoff = budgets.setdefault("gateway_backoff_seconds", 60)
     if type(backoff) not in (int, float) or backoff <= 0:
         raise ValueError("gateway_backoff_seconds must be a positive number")
+    # Bounded automatic rework of upstream integrate when `round` proves a correctness failure
+    # on the frozen integrated commit (0 disables auto-rework).
+    max_reworks = budgets.setdefault("max_integrate_reworks", 1)
+    if isinstance(max_reworks, bool) or not isinstance(max_reworks, int) or max_reworks < 0:
+        raise ValueError("budget.max_integrate_reworks must be a non-negative integer")
     # Soft wrap-up margin before hard stage timeout: controller writes request.wrap_up_signal
     # so running stages can finalize their last verified snapshot cleanly instead of being killed.
     wrap_up = budgets.setdefault("wrap_up_seconds", 900)

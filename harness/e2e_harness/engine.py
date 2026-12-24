@@ -128,6 +128,29 @@ def clone_snapshot(source, target, include_dirty=False):
         check=True,
         timeout=180,
     )
+    # `git clone` leaves git submodule directories (such as EvoKernel's skills/KernelWiki,
+    # iket-profiling-skill, ncu-report-skill) empty. Copy any populated submodule trees under
+    # skills/ from the source checkout so isolated snapshots preserve all agent skills.
+    src_skills = source / "skills"
+    dst_skills = target / "skills"
+    if src_skills.is_dir() and dst_skills.is_dir():
+        for src_child in sorted(src_skills.iterdir()):
+            if not src_child.is_dir() or src_child.name.startswith("."):
+                continue
+            dst_child = dst_skills / src_child.name
+            has_src_files = any(p.is_file() and ".git" not in p.parts for p in src_child.rglob("*"))
+            has_dst_files = dst_child.is_dir() and any(
+                p.is_file() and ".git" not in p.parts for p in dst_child.rglob("*")
+            )
+            if has_src_files and not has_dst_files:
+                if dst_child.exists():
+                    shutil.rmtree(dst_child)
+                shutil.copytree(
+                    src_child,
+                    dst_child,
+                    symlinks=True,
+                    ignore=shutil.ignore_patterns(".git"),
+                )
     if include_dirty:
         diff = git(source, "diff", "HEAD", "--binary")
         if diff:
@@ -1671,6 +1694,31 @@ class Controller:
                     )
                     try:
                         self.backend.execute(request, self.stop, fds)
+                    except RuntimeError as exc:
+                        # `e2e_harness.accept` exits with code 2 when it writes a complete,
+                        # schema-valid rejected verdict (`status == "ok"`, `decision.accepted is False`).
+                        # Accept that completed verdict so the controller records `REJECTED` instead
+                        # of crashing and retrying 5x on the identical frozen commit.
+                        out_path = Path(request["output_path"])
+                        accepted_rejected_verdict = False
+                        if (
+                            stage in ("e2e", "e2e_full")
+                            and "command exited 2;" in str(exc)
+                            and out_path.is_file()
+                        ):
+                            try:
+                                cand_res = read_json(out_path)
+                                if (
+                                    isinstance(cand_res, dict)
+                                    and cand_res.get("status") == "ok"
+                                    and isinstance(cand_res.get("decision"), dict)
+                                    and cand_res["decision"].get("accepted") is False
+                                ):
+                                    accepted_rejected_verdict = True
+                            except Exception:
+                                accepted_rejected_verdict = False
+                        if not accepted_rejected_verdict:
+                            raise
                     except TimeoutError as exc:
                         # A stage that times out may still have written a valid result (e.g. a
                         # 12h cell whose driver exits exactly at the stage budget). Accept it
@@ -1764,6 +1812,7 @@ class Controller:
                         # A result without an acceptance record is the stage's own full measurement.
                         default_acc = {"suite": "full", "final": True} if stage == "e2e_full" else {"final": True}
                         result["decision"] = {
+                            **(result.get("decision") or {}),
                             **compare(result, self.cfg["gates"]),
                             **result.get("acceptance", default_acc),
                             "notes": result.get("notes", []),
@@ -1792,6 +1841,21 @@ class Controller:
                         return "cancelled", {"attempts": attempt - 1, "error": feedback}
                     continue
                 write_json(folder / "failure.json", failure)
+                # When `round` explicitly reports `correctness_passed: false` on a frozen integrate
+                # commit, retrying `round` on the identical frozen commit cannot fix the code bug;
+                # fail fast so the controller can automatically rework upstream `integrate`.
+                if stage == "round" and (folder / "result.json").is_file():
+                    try:
+                        round_res = read_json(folder / "result.json")
+                    except Exception:
+                        round_res = None
+                    if isinstance(round_res, dict) and round_res.get("correctness_passed") is False:
+                        return "failed", {
+                            "attempts": attempt,
+                            "error": feedback,
+                            "round_correctness_failed": True,
+                            "root_cause": round_res.get("root_cause"),
+                        }
                 attempt += 1
         return "failed", {
             "attempts": self.cfg["budget"]["attempts"],
@@ -1940,6 +2004,75 @@ class Controller:
         )
         return report
 
+    def _maybe_rework_integrate_from_round(self, round_job, round_data):
+        """When `round` proves a correctness failure on a frozen upstream integrate commit,
+        automatically re-arm that integrate job (bounded by `budget.max_integrate_reworks`)
+        with the round's root-cause feedback and archived workspace path."""
+        max_reworks = int(self.cfg["budget"].get("max_integrate_reworks", 1))
+        if max_reworks <= 0:
+            return False
+        rows = self.db.rows()
+        commit_id = round_job.get("commit_job") or self._round_commit_job_id(
+            round_job["layout"], round_job["round"], rows
+        )
+        if not commit_id or commit_id not in rows:
+            return False
+        commit_row = rows[commit_id]
+        round_row = rows[round_job["id"]]
+        reworks = max(
+            int(round_row.get("reworks_triggered") or 0),
+            int(commit_row.get("round_reworks") or 0),
+            len(list((self.root / "jobs").glob(f"{commit_id}.rework-*"))),
+        )
+        if reworks >= max_reworks:
+            return False
+
+        stamp = time.time_ns()
+        archived_ws = commit_row.get("workspace") or ""
+        commit_dir = self.root / "jobs" / commit_id
+        if commit_dir.exists():
+            archived_commit_dir = commit_dir.with_name(f"{commit_id}.rework-{reworks + 1}-{stamp}")
+            commit_dir.rename(archived_commit_dir)
+            if archived_ws:
+                try:
+                    rel = Path(archived_ws).resolve().relative_to(commit_dir.resolve())
+                    archived_ws = str(archived_commit_dir / rel)
+                except ValueError:
+                    archived_ws = str(archived_commit_dir)
+        round_dir = self.root / "jobs" / round_job["id"]
+        if round_dir.exists():
+            round_dir.rename(round_dir.with_name(f"{round_job['id']}.rework-{reworks + 1}-{stamp}"))
+
+        rc = round_data.get("root_cause")
+        rc_text = json.dumps(rc, ensure_ascii=False) if isinstance(rc, (dict, list)) else str(rc or "")
+        parts = [
+            f"DOWNSTREAM {round_job['id']} PROVED A CORRECTNESS FAILURE ON FROZEN {commit_id} COMMIT.",
+            f"ERROR: {round_data.get('error', '')}",
+        ]
+        if archived_ws:
+            parts.append(
+                f"ARCHIVED PRIOR WORKSPACE: {archived_ws} (you may fetch/cherry-pick from it instead of starting from scratch)."
+            )
+        if rc_text:
+            parts.append(f"ROOT CAUSE: {rc_text[:3000]}")
+        rework_feedback = " ".join(p for p in parts if p)
+
+        self.db.set(
+            commit_id,
+            "pending",
+            {"attempts": 0, "error": rework_feedback, "round_reworks": reworks + 1},
+        )
+        self.db.set(
+            round_job["id"],
+            "pending",
+            {"attempts": 0, "error": "", "reworks_triggered": reworks + 1},
+        )
+        print(
+            f"REWORK {commit_id} <- {round_job['id']} (rework {reworks + 1}/{max_reworks})",
+            flush=True,
+        )
+        return True
+
     def run(self):
         with exclusive_file(self.root / "controller.lock"):
             old_handlers = {}
@@ -2026,6 +2159,13 @@ class Controller:
                                 el, summary = summarize_job(job, {"state": state, **data}, run_root=self.root)
                                 tail = f" ({format_duration(el)}) — {summary}" if summary else ""
                                 print(f"{state.upper()} {job['id']}{tail}", flush=True)
+                                if (
+                                    job["stage"] == "round"
+                                    and state == "failed"
+                                    and data.get("round_correctness_failed")
+                                    and not self.stop.is_set()
+                                ):
+                                    self._maybe_rework_integrate_from_round(job, data)
                                 changed = True
                         if changed:
                             self.refresh_plan()

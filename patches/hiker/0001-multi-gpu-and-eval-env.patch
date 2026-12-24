@@ -1,21 +1,3 @@
-From e9d1b83542ccc89e959962fb14233b46a91ff817 Mon Sep 17 00:00:00 2001
-From: EvoInf-EvoInfer <evoinf-evoinfer@local>
-Date: Sat, 12 Dec 2026 13:35:40 +0800
-Subject: [PATCH] feat(gpu_runner): support arbitrary multi-GPU eval/dev leases
- and host-side ro eval mounts/env
-
----
- .../bench/adapters/sol_execbench/custom_op.py |  21 +++
- .../bench/adapters/sol_execbench/evaluator.py |  10 +-
- src/hiker/cli/main.py                         |   7 +-
- src/hiker/gpu_runner/accel.py                 |  36 +++++
- src/hiker/gpu_runner/client.py                | 130 ++++++++++++++++--
- src/hiker/gpu_runner/daemon.py                |  28 ++--
- src/hiker/gpu_runner/runner.py                | 110 ++++++++++++---
- tests/test_multi_gpu_and_eval_env.py          | 118 ++++++++++++++++
- 8 files changed, 421 insertions(+), 39 deletions(-)
- create mode 100644 tests/test_multi_gpu_and_eval_env.py
-
 diff --git a/src/hiker/bench/adapters/sol_execbench/custom_op.py b/src/hiker/bench/adapters/sol_execbench/custom_op.py
 index ef8983b..949d009 100644
 --- a/src/hiker/bench/adapters/sol_execbench/custom_op.py
@@ -104,7 +86,7 @@ index 8fd814d..9844048 100644
                  extra_mounts=[work, task_dir, pdir.parent],
                  purpose=gpu.runner.PURPOSE_EVAL, allow_gpus=gpus)
 diff --git a/src/hiker/cli/main.py b/src/hiker/cli/main.py
-index 797b614..b50010f 100644
+index 1346f16..1063883 100644
 --- a/src/hiker/cli/main.py
 +++ b/src/hiker/cli/main.py
 @@ -445,9 +445,11 @@ def cmd_gpu_run(a) -> int:
@@ -121,7 +103,7 @@ index 797b614..b50010f 100644
                f"purpose={res.purpose} image={res.image or '-'} → {a.output}")
      else:
          sys.stdout.write(pathlib.Path(res.stdout_path).read_text() if res.stdout_path else "")
-@@ -695,6 +697,7 @@ def build_parser() -> argparse.ArgumentParser:
+@@ -696,6 +698,7 @@ def build_parser() -> argparse.ArgumentParser:
          formatter_class=argparse.RawDescriptionHelpFormatter,
      )
      s.add_argument("--policy", default=gpolicy.LEAST_OCCUPIED, choices=list(gpolicy.POLICIES))
@@ -130,7 +112,7 @@ index 797b614..b50010f 100644
      s.add_argument("-o", "--output", default=None,
                     help="write output to a file instead of stdout "
 diff --git a/src/hiker/gpu_runner/accel.py b/src/hiker/gpu_runner/accel.py
-index 07d1c91..cdd27fb 100644
+index 00071f8..dc7fa86 100644
 --- a/src/hiker/gpu_runner/accel.py
 +++ b/src/hiker/gpu_runner/accel.py
 @@ -106,15 +106,43 @@ class AccelBackend(abc.ABC):
@@ -460,7 +442,7 @@ index 20dbb90..0422830 100644
  
  class _Handler(socketserver.StreamRequestHandler):
 diff --git a/src/hiker/gpu_runner/runner.py b/src/hiker/gpu_runner/runner.py
-index 8f06788..11b2f7a 100644
+index a5b97b9..6eb3c0a 100644
 --- a/src/hiker/gpu_runner/runner.py
 +++ b/src/hiker/gpu_runner/runner.py
 @@ -35,7 +35,8 @@ ENV_ALLOW = (
@@ -473,7 +455,7 @@ index 8f06788..11b2f7a 100644
  )
  
  
-@@ -185,9 +186,49 @@ def bench_src() -> pathlib.Path:
+@@ -186,9 +187,49 @@ def bench_src() -> pathlib.Path:
      return pathlib.Path(os.environ.get("HIKER_BENCH_SRC") or util.bench_repo()).resolve()
  
  
@@ -524,7 +506,7 @@ index 8f06788..11b2f7a 100644
  
      The daemon uses it too: if an extra_mount declared by a caller already falls under one of
      these roots, it is already mounted and need not (and must not) be rejected as a privilege
-@@ -213,7 +254,11 @@ def fixed_roots() -> List[tuple]:
+@@ -214,7 +255,11 @@ def fixed_roots() -> List[tuple]:
          evaluation always passed the in-container path `/root/.cache/sol_execbench`, and the
          host copy was never used.
      """
@@ -537,7 +519,40 @@ index 8f06788..11b2f7a 100644
  
  
  #: Compile cache inside the exec container; no host directory is mounted, so it is destroyed
-@@ -315,7 +360,7 @@ exit "$rc"
+@@ -266,6 +311,22 @@ def _under(p: pathlib.Path, root: pathlib.Path) -> bool:
+     return p == root or root in p.parents
+ 
+ 
++def _discover_run_bench_assets(cwd: pathlib.Path) -> Optional[pathlib.Path]:
++    """Auto-discover a run-level lightweight `bench_assets/` directory above `cwd` (ro).
++
++    When `hiker-gpud` is launched once per experiment (`--allow <exp>/runs`), individual runs
++    create `<run_dir>/bench_assets/` dynamically at run start. Mounting it read-only here ensures
++    `eval` and `dev` containers always see the run's lightweight capture/reference assets without
++    restarting `hiker-gpud` or hand-editing `HIKER_EXTRA_RO_MOUNTS` per run.
++    """
++    cwd = pathlib.Path(cwd).resolve()
++    for parent in [cwd, *cwd.parents]:
++        cand = parent / "bench_assets"
++        if cand.is_dir() and (parent / "jobs").is_dir():
++            return cand.resolve()
++    return None
++
++
+ def _mount_roots(cwd: pathlib.Path, extra: Sequence[os.PathLike] = ()) -> List[tuple]:
+     """(host path, read-only?). Fixed ro roots + task directory rw + extras outside both (rw).
+ 
+@@ -274,6 +335,9 @@ def _mount_roots(cwd: pathlib.Path, extra: Sequence[os.PathLike] = ()) -> List[t
+     host-side calls (broker / seed) are trusted and mounted as given.
+     """
+     roots = fixed_roots()
++    run_assets = _discover_run_bench_assets(cwd)
++    if run_assets is not None and not any(_under(run_assets, r) for r, _ in roots):
++        roots.append((run_assets, True))
+     for p in [task_scope(cwd), *(pathlib.Path(x) for x in extra)]:
+         p = pathlib.Path(p).resolve()
+         if not p.exists():
+@@ -316,7 +380,7 @@ exit "$rc"
  DEV_SHM_SIZE = "16g"
  
  
@@ -546,7 +561,7 @@ index 8f06788..11b2f7a 100644
      """Permission/network differences between the two purposes -- **only here**; clients
      cannot touch any of it.
  
-@@ -334,8 +379,12 @@ def _purpose_args(purpose: str, rw_paths: Sequence[pathlib.Path]) -> List[str]:
+@@ -335,8 +399,12 @@ def _purpose_args(purpose: str, rw_paths: Sequence[pathlib.Path]) -> List[str]:
          the three containers should not get an extra way out.
      """
      if purpose != PURPOSE_DEV:
@@ -561,7 +576,7 @@ index 8f06788..11b2f7a 100644
              "--network", "none", "--entrypoint", "/bin/bash"]
      uid, gid = os.getuid(), os.getgid()
      if uid != 0:
-@@ -347,14 +396,22 @@ def _purpose_args(purpose: str, rw_paths: Sequence[pathlib.Path]) -> List[str]:
+@@ -348,14 +416,22 @@ def _purpose_args(purpose: str, rw_paths: Sequence[pathlib.Path]) -> List[str]:
  def build_docker_cmd(
      cmd: Sequence[str], *, gpu: int, cwd: os.PathLike,
      env: Dict[str, str], extra_mounts: Sequence[os.PathLike] = (),
@@ -586,7 +601,7 @@ index 8f06788..11b2f7a 100644
          "--ulimit", "memlock=-1", "--ulimit", "stack=67108864",
          "-w", str(cwd),
          # The image entrypoint insists that /sol-execbench is a mount point with the trace dir
-@@ -362,15 +419,25 @@ def build_docker_cmd(
+@@ -363,15 +439,25 @@ def build_docker_cmd(
          # for absolute paths.
          "-v", f"{bench}:/sol-execbench:ro",
          "-e", "FLASHINFER_TRACE_DIR=/sol-execbench/data/flashinfer-trace",
@@ -615,7 +630,7 @@ index 8f06788..11b2f7a 100644
      safe_env.setdefault("SOLEXECBENCH_CACHE_PATH", CONTAINER_CACHE)
      for k, v in safe_env.items():
          args += ["-e", f"{k}={v}"]
-@@ -413,7 +480,7 @@ def _docker(args: List[str], timeout: int = 60) -> subprocess.CompletedProcess:
+@@ -414,7 +500,7 @@ def _docker(args: List[str], timeout: int = 60) -> subprocess.CompletedProcess:
  def _run_docker(
      cmd: Sequence[str], *, gpu: int, cwd: os.PathLike, env: Dict[str, str],
      timeout: int, stdout_path: Optional[os.PathLike], extra_mounts: Sequence[os.PathLike],
@@ -624,7 +639,7 @@ index 8f06788..11b2f7a 100644
  ) -> tuple:
      """create -> start -> wait -> logs -> rm.
  
-@@ -423,7 +490,7 @@ def _run_docker(
+@@ -424,7 +510,7 @@ def _run_docker(
      output at all.
      """
      args = build_docker_cmd(cmd, gpu=gpu, cwd=cwd, env=env, extra_mounts=extra_mounts,
@@ -633,7 +648,7 @@ index 8f06788..11b2f7a 100644
      cre = _docker(["create", *args])
      if cre.returncode != 0:
          return 127, False, f"docker create failed: {cre.stderr.strip()[:500]}"
-@@ -469,28 +536,35 @@ def execute(
+@@ -470,28 +556,35 @@ def execute(
      cmd: Sequence[str], *, gpu: int, cwd: os.PathLike, env: Dict[str, str],
      timeout: int, stdout_path: Optional[os.PathLike] = None,
      extra_mounts: Sequence[os.PathLike] = (),
@@ -798,6 +813,3 @@ index 0000000..01c3dd4
 +    (op / "definition.json").write_text(json.dumps({"name": "my_layer", "gpus": 0}))
 +    with pytest.raises(ValueError):
 +        custom_op.required_gpus(op)
--- 
-2.34.1
-

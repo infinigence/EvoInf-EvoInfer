@@ -55,6 +55,71 @@ def render(template, values):
     return text
 
 
+def hydrate_hiker_skill_submodules(hiker_dir: Path) -> list[str]:
+    """Populate empty EvoKernel ``skills/*`` submodule dirs from the local git origin chain.
+
+    ``git clone`` of an EvoKernel checkout leaves submodule directories (e.g. ``skills/KernelWiki``,
+    ``skills/iket-profiling-skill``, ``skills/ncu-report-skill``) empty. Walking local ``origin``
+    remotes up to 3 hops restores populated skill trees into the isolated cell snapshot before
+    preflight runs.
+    """
+    hiker_dir = Path(hiker_dir).resolve()
+    dst_skills = hiker_dir / "skills"
+    if not dst_skills.is_dir():
+        return []
+    empty_dirs = [
+        child
+        for child in sorted(dst_skills.iterdir())
+        if child.is_dir()
+        and not child.name.startswith(".")
+        and not any(p.is_file() and ".git" not in p.parts for p in child.rglob("*"))
+    ]
+    if not empty_dirs:
+        return []
+
+    # Discover candidate local source repos by following `git remote get-url origin`.
+    sources: list[Path] = []
+    cur = hiker_dir
+    seen = {str(cur)}
+    for _ in range(3):
+        proc = subprocess.run(
+            ["git", "-C", str(cur), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+        )
+        raw = (proc.stdout or "").strip()
+        if proc.returncode != 0 or not raw or "://" in raw or raw.startswith("git@"):
+            break
+        cand = Path(raw).expanduser()
+        if not cand.is_absolute():
+            cand = (cur / cand).resolve()
+        else:
+            cand = cand.resolve()
+        if str(cand) in seen or not cand.is_dir():
+            break
+        seen.add(str(cand))
+        sources.append(cand)
+        cur = cand
+
+    hydrated: list[str] = []
+    for dst_child in empty_dirs:
+        for src_repo in sources:
+            src_child = src_repo / "skills" / dst_child.name
+            if not src_child.is_dir():
+                continue
+            if any(p.is_file() and ".git" not in p.parts for p in src_child.rglob("*")):
+                shutil.rmtree(dst_child)
+                shutil.copytree(
+                    src_child,
+                    dst_child,
+                    symlinks=True,
+                    ignore=shutil.ignore_patterns(".git"),
+                )
+                hydrated.append(dst_child.name)
+                break
+    return hydrated
+
+
 def audit_skill_dirs(root: Path) -> list[dict]:
     """Return file-count and byte-size stats for every skill subdirectory under ``root``."""
     root = Path(root)
@@ -762,6 +827,11 @@ def main(argv=None):
     auto_ro = discover_workload_ro_mounts(a.hiker, a.task)
     if auto_ro:
         env["HIKER_EXTRA_RO_MOUNTS"] = merge_ro_mounts(env.get("HIKER_EXTRA_RO_MOUNTS", ""), auto_ro)
+
+    # Restore any empty git-submodule skill trees from local origin snapshots before preflight.
+    hydrated_skills = hydrate_hiker_skill_submodules(a.hiker)
+    if hydrated_skills:
+        print(f"[hiker-cell] hydrated empty skill submodules from origin: {hydrated_skills}", flush=True)
 
     # Fail-fast preflight on EvoKernel checkout (empty skill submodules & required patches).
     req_gpus = task_required_gpus(a.hiker, a.task)
