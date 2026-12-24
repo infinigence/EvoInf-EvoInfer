@@ -223,5 +223,134 @@ class HikerPatchBenchAssetsTests(unittest.TestCase):
         self.assertIn('cand = parent / "bench_assets"', patch_text)
 
 
+class WithinPromptSetCvAndAcceptStabilityTests(unittest.TestCase):
+    @staticmethod
+    def _wave(tps, req_ids, ttft=250.0, tpot=6.0):
+        return {
+            "throughput": tps,
+            "ttft_p99_ms": ttft,
+            "tpot_p99_ms": tpot,
+            "error_rate": 0.0,
+            "fallback_rate": 0.0,
+            "peak_memory_gb": 100.0,
+            "requests": [{"id": rid, "cached_tokens": 0} for rid in req_ids],
+            "prompt_tokens": 1000,
+            "cached_tokens": 0,
+        }
+
+    def test_within_prompt_set_cv_ignores_inter_prompt_heterogeneity_but_catches_real_instability(self):
+        from e2e_harness import config as cfg_mod
+        from e2e_harness import evidence
+
+        # Two distinct bs=1 prompts repeated across A1/A2 and B1/B2.
+        # On candidate B, prompt p0 is ~151 tok/s and prompt p1 is ~179 tok/s:
+        # pooled raw CV is 0.0874 (> 0.05), while within-prompt repetition CV is 0.0195 (<= 0.05).
+        stable_res = {
+            "measurements": [
+                {
+                    "case_id": "bs1-one_long_rest_short",
+                    "quality_passed": True,
+                    "baseline_samples": [
+                        self._wave(147.3, ["p0"]),
+                        self._wave(150.2, ["p1"]),
+                        self._wave(151.9, ["p0"]),
+                        self._wave(154.5, ["p1"]),
+                    ],
+                    "candidate_samples": [
+                        self._wave(148.0, ["p0"]),
+                        self._wave(175.8, ["p1"]),
+                        self._wave(153.9, ["p0"]),
+                        self._wave(182.4, ["p1"]),
+                    ],
+                }
+            ]
+        }
+        dec = evidence.compare(stable_res, {**cfg_mod.DEFAULT_GATES, "adaptive_cv_factor": 1.5})
+        self.assertTrue(dec["accepted"], dec["reasons"])
+        stab = dec["case_stability"]["bs1-one_long_rest_short"]
+        self.assertEqual(stab["scope"], "within_prompt_set")
+        self.assertLess(stab["candidate_cv"], 0.025)
+        self.assertGreater(stab["raw_candidate_cv"], 0.08)
+
+        # Genuine instability on the SAME prompt p0 (148.0 vs 182.4 -> CV > 0.10) MUST still be rejected.
+        unstable_res = {
+            "measurements": [
+                {
+                    "case_id": "bs1-one_long_rest_short",
+                    "quality_passed": True,
+                    "baseline_samples": [
+                        self._wave(147.3, ["p0"]),
+                        self._wave(150.2, ["p1"]),
+                        self._wave(151.9, ["p0"]),
+                        self._wave(154.5, ["p1"]),
+                    ],
+                    "candidate_samples": [
+                        self._wave(148.0, ["p0"]),
+                        self._wave(175.8, ["p1"]),
+                        self._wave(182.4, ["p0"]),
+                        self._wave(176.2, ["p1"]),
+                    ],
+                }
+            ]
+        }
+        bad = evidence.compare(unstable_res, {**cfg_mod.DEFAULT_GATES, "adaptive_cv_factor": 1.5})
+        self.assertFalse(bad["accepted"])
+        self.assertTrue(any("unstable candidate repetitions CV=" in r for r in bad["reasons"]))
+
+    def test_quality_judge_short_circuits_identical_both_empty_pairs_only(self):
+        from e2e_harness import quality as q
+
+        pairs = [
+            q.Pair("p-both-empty", "AB", "c1", "A1", "B1", {
+                "pair_id": "p-both-empty", "prompt": "q", "expected": {},
+                "response_1": "", "response_2": "   ",
+            }),
+            q.Pair("p-one-empty", "AB", "c2", "A1", "B1", {
+                "pair_id": "p-one-empty", "prompt": "q", "expected": {},
+                "response_1": "ANSWER: A", "response_2": "",
+            }),
+        ]
+        seen_ids = []
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp, "judge.py")
+            script.write_text(
+                "import json, sys\n"
+                "prompt = sys.argv[-1]\n"
+                "items = json.loads(prompt.split('Items:\\n\\n', 1)[1])\n"
+                "out = [{'pair_id': it['pair_id'], 'verdict': 'different', 'reason': 'one empty'} for it in items]\n"
+                "print(json.dumps(out))\n",
+                encoding="utf-8",
+            )
+            cfg = q.JudgeConfig(
+                argv=(sys.executable, str(script), "--model", "fake-1", "{prompt}"),
+                model="fake-1",
+                batch_size=8,
+                parallelism=1,
+            )
+            verdicts, raw = q.run_judge(pairs, cfg)
+            seen_ids = [pid for r in raw for pid in r["pair_ids"]]
+        self.assertEqual(verdicts["p-both-empty"]["verdict"], "same")
+        self.assertEqual(verdicts["p-one-empty"]["verdict"], "different")
+        self.assertEqual(seen_ids, ["p-one-empty"])
+
+    def test_accept_fire_synchronizes_concurrent_wave_with_barrier(self):
+        from unittest import mock
+        from e2e_harness import accept
+
+        barriers = []
+
+        def fake_stream(site, messages, max_tokens, extra, *, start_barrier=None):
+            barriers.append(start_barrier)
+            if start_barrier is not None:
+                start_barrier.wait(timeout=5)
+            return {"ok": messages[0]["content"]}
+
+        reqs = [([{"role": "user", "content": f"r{i}"}], 16, {}) for i in range(4)]
+        with mock.patch.object(accept, "stream_chat", side_effect=fake_stream):
+            out = accept.fire(None, reqs, 4)
+        self.assertEqual(len(out), 4)
+        self.assertTrue(all(b is not None and b is barriers[0] for b in barriers))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -407,12 +407,30 @@ def _judge_batch(index, batch, cfg, template):
 
 def run_judge(pairs, cfg):
     """Return ({pair_id: verdict}, raw judge outputs). Any missing or malformed verdict raises."""
+    verdicts, raw = {}, []
+    to_judge = []
+    for pair in pairs:
+        r1 = (pair.view.get("response_1") or "").strip()
+        r2 = (pair.view.get("response_2") or "").strip()
+        if not r1 and not r2:
+            # Identical empty outputs (e.g., both arms truncated inside thinking) are
+            # reflexively equivalent; avoid LLM judge flip-flopping on ("", "").
+            # Empty vs non-empty still goes to the judge, and aggregate() independently
+            # enforces degenerate/truncation drop gates.
+            verdicts[pair.pair_id] = {
+                "pair_id": pair.pair_id,
+                "verdict": "same",
+                "reason": "Both responses are empty (identical empty output).",
+            }
+        else:
+            to_judge.append(pair)
+    if not to_judge:
+        return verdicts, raw
     template = cfg.template
-    batches = _batches(pairs, cfg)
+    batches = _batches(to_judge, cfg)
     with ThreadPoolExecutor(cfg.parallelism) as pool:
         results = list(pool.map(lambda ib: _judge_batch(ib[0], ib[1], cfg, template),
                                 enumerate(batches)))
-    verdicts, raw = {}, []
     for got, outs in results:
         verdicts.update(got)
         raw.extend(outs)
