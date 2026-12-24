@@ -68,6 +68,14 @@ DEFAULT_GATES = {
     # guidance in ADDITIONAL.md / round.md; set true only if you additionally want an explicit
     # inherited_seeds.json audit receipt gate.
     "require_layer_seed_inheritance": False,
+    # Phase 3 capture fidelity gates:
+    # - baseline_parity_bounds: allowed [min_ratio, max_ratio] between offline baseline_table
+    #   latency and serving_profile_ms (when recorded in baseline_table.json).
+    # - forbidden_reference_kernels: regexes forbidden in smoke.top_kernels (catches silent fallback).
+    # - min_block_e2e_gain: advisory Amdahl E2E speedup threshold after blocks finish (0.0 = off).
+    "baseline_parity_bounds": [0.5, 2.0],
+    "forbidden_reference_kernels": [],
+    "min_block_e2e_gain": 0.0,
     "repeats": 3,
 }
 SPEED_METRICS = ("throughput", "tpot", "round_ms")
@@ -120,6 +128,23 @@ def normalize_gates(gates):
         raise ValueError("require_baseline_smoke must be a boolean")
     if not isinstance(gates.get("require_layer_seed_inheritance", False), bool):
         raise ValueError("require_layer_seed_inheritance must be a boolean")
+    bounds = gates.get("baseline_parity_bounds")
+    if bounds is not None:
+        if (
+            not isinstance(bounds, list)
+            or len(bounds) != 2
+            or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 for v in bounds)
+            or float(bounds[0]) >= float(bounds[1])
+        ):
+            raise ValueError("gates.baseline_parity_bounds must be [low, high] with 0 < low < high")
+    forb_k = gates.get("forbidden_reference_kernels", [])
+    if not isinstance(forb_k, list) or not all(isinstance(p, str) and p for p in forb_k):
+        raise ValueError("gates.forbidden_reference_kernels must be a list of non-empty regex strings")
+    for pat in forb_k:
+        re.compile(pat)
+    min_bg = gates.get("min_block_e2e_gain", 0.0)
+    if isinstance(min_bg, bool) or not isinstance(min_bg, (int, float)) or min_bg < 0:
+        raise ValueError("gates.min_block_e2e_gain must be a non-negative number")
     for k, v in gates.items():
         if k in (
             "speed_metric",
@@ -128,6 +153,8 @@ def normalize_gates(gates):
             "cv_method",
             "require_baseline_smoke",
             "require_layer_seed_inheritance",
+            "baseline_parity_bounds",
+            "forbidden_reference_kernels",
         ) or (
             k in OPTIONAL_GATES and v is None
         ):
@@ -337,6 +364,12 @@ def load_config(path):
         raise ValueError("budget.parallel_tracks must be a boolean")
     if par_tracks and not serving_opt_enabled:
         raise ValueError("budget.parallel_tracks requires budget.serving_opt_enabled=true")
+    bft = budgets.setdefault("block_fast_track_e2e", False)
+    if not isinstance(bft, bool):
+        raise ValueError("budget.block_fast_track_e2e must be a boolean")
+    bft_min = budgets.setdefault("block_fast_track_min_e2e_speedup", 1.03)
+    if isinstance(bft_min, bool) or not isinstance(bft_min, (int, float)) or bft_min <= 1.0:
+        raise ValueError("budget.block_fast_track_min_e2e_speedup must be > 1.0")
     pw_raw = budgets.get("physical_wall")
     if pw_raw is None:
         pw = dict(DEFAULT_PHYSICAL_WALL)

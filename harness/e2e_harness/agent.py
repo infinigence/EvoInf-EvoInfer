@@ -530,11 +530,15 @@ Every contract carries engine_binding=<the block's symbol>, task_md={{path,sha25
 task-level additional_md={{path,sha256}} + additional_slots={{task_id,profile_focus,attempt_topics,workload_provenance,keep_threshold,bench_command?}}
 (or legacy agents_md/agents_slots if cell_policy uses agents_template instead of device_doc),
 and recipe_evidence with precision, workload, dump, smoke, noise and baseline_table, each {{path,sha256}}:
-- smoke: {{passed:true, workloads:[every workload id]}} from the frozen evaluator scoring an
-  identity candidate; a harness that cannot run unchanged is not a task.
+- smoke: {{passed:true, workloads:[every workload id], top_kernels?:[{{name,self_cuda_ms,pct}}]}}
+  from the frozen evaluator scoring an identity candidate (run with `--profile-smoke` to record
+  reference top CUDA kernels and prove the quantized production path ran with no silent fallback);
+  a harness that cannot run unchanged is not a task.
 - noise: {{runs:>=2, per_workload:{{id: relative run-to-run spread}}, keep_threshold}} from running the
   baseline as the candidate at least twice; keep_threshold must be at least the p90 spread.
-- baseline_table: {{unit, per_workload:{{id: baseline time}}}} — ALSO write these measured baseline
+- baseline_table: {{unit, per_workload:{{id: baseline time}}, serving_profile_ms?}} — record
+  `serving_profile_ms` (expected per-layer module latency from `r0.baseline`) to validate offline
+  baseline latency parity against live serving, and ALSO write these measured baseline
   latencies into `<op>/timings.csv` (`workload,baseline_ms,sol_ms`) for Hiker ops so tuning cells
   can skip `prepare_baseline()` (`seed_eval: false`) and run zero-patch on upstream EvoKernel.
 - precision: {{tolerance, engine_reference, negative_controls?}}: bounds calibrated against the

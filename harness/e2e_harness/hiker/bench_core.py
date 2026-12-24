@@ -46,6 +46,7 @@ PASSED scores 0 in Hiker.
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime
 import importlib.util
 import inspect
@@ -74,6 +75,124 @@ def _load_module(path, name):
         return mod
     finally:
         sys.path.remove(str(path.parent))
+
+
+def expand_call_chain(calls, repeats=1):
+    """Expand a multi-layer call chain by cycling through ``calls`` ``repeats`` times.
+
+    Increases total GPU work per CUDA-graph replay (e.g. 3 distinct layers x 3 = 9 calls)
+    to amortize launch/timer jitter while rotating weights between consecutive calls.
+    """
+    n = int(repeats or 1)
+    if n <= 1 or not calls:
+        return list(calls)
+    return list(calls) * n
+
+
+_FORBIDDEN_STREAM_ATTRS = frozenset({"Stream", "ExternalStream", "wait_stream", "stream"})
+_FORBIDDEN_STREAM_SUBSTRS = ("cudaStreamCreate", "cudaStreamCreateWithFlags", "cudaStreamCreateWithPriority")
+
+
+def scan_solution_anti_cheat(source_paths, *, allow_multi_stream=False):
+    """Lightweight static AST audit catching multi-stream / cross-call pipelining hacks early.
+
+    Returns a list of violation strings (empty when clean). Legitimate single-stream lazy
+    JIT caches are never flagged; only explicit extra-stream creation or cross-stream waits
+    are blocked unless ``allow_multi_stream=True``.
+    """
+    if allow_multi_stream:
+        return []
+    violations = []
+    for raw_path in source_paths:
+        p = pathlib.Path(raw_path)
+        if not p.is_file() or p.suffix != ".py":
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for token in _FORBIDDEN_STREAM_SUBSTRS:
+            if token in text:
+                violations.append(f"{p.name}: forbidden stream API '{token}' (single-stream rule)")
+        try:
+            tree = ast.parse(text, filename=str(p))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                if isinstance(fn, ast.Attribute) and fn.attr in _FORBIDDEN_STREAM_ATTRS:
+                    # Allow torch.cuda.current_stream() / torch.cuda.default_stream(); forbid Stream()/stream()/wait_stream()
+                    if fn.attr == "Stream" or fn.attr == "ExternalStream":
+                        violations.append(
+                            f"{p.name}:{node.lineno}: extra CUDA stream creation ({fn.attr}) violates single-stream rule"
+                        )
+                    elif fn.attr == "wait_stream":
+                        violations.append(
+                            f"{p.name}:{node.lineno}: cross-stream synchronization (wait_stream) violates single-stream rule"
+                        )
+                elif isinstance(fn, ast.Name) and fn.id in ("Stream", "ExternalStream"):
+                    violations.append(
+                        f"{p.name}:{node.lineno}: extra CUDA stream creation ({fn.id}) violates single-stream rule"
+                    )
+    return list(dict.fromkeys(violations))
+
+
+def _solution_source_paths(solution_json):
+    sol = json.loads(pathlib.Path(solution_json).read_text())
+    spec = sol.get("spec") or sol
+    entry = spec.get("entry_point") or "kernel.py::run"
+    file, _, _ = entry.partition("::")
+    base = pathlib.Path(solution_json).resolve().parent
+    paths = []
+    entry_path = (base / file).resolve()
+    if entry_path.is_file():
+        paths.append(entry_path)
+    for src in sol.get("sources") or []:
+        sp = (base / src.get("path", "")).resolve()
+        if sp.is_file() and sp not in paths:
+            paths.append(sp)
+    return paths
+
+
+def _profile_reference_top_kernels(fn, rearm, calls, device, top_k=5):
+    """Best-effort CUDA kernel profile of reference.py during --profile-smoke to catch silent fallbacks."""
+    try:
+        import torch
+        from torch.profiler import ProfilerActivity, profile
+    except Exception:
+        return []
+    if not torch.cuda.is_available():
+        return []
+    try:
+        torch.cuda.synchronize(device)
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            _call_chain(fn, rearm, calls, device)
+            torch.cuda.synchronize(device)
+        events = []
+        total_us = 0.0
+        for ev in prof.key_averages():
+            cuda_us = float(
+                getattr(ev, "self_device_time_total", None)
+                or getattr(ev, "self_cuda_time_total", 0.0)
+                or 0.0
+            )
+            if cuda_us > 0:
+                total_us += cuda_us
+                events.append((cuda_us, ev.key))
+        events.sort(reverse=True)
+        out = []
+        for cuda_us, name in events[:top_k]:
+            out.append(
+                {
+                    "name": name,
+                    "self_cuda_ms": round(cuda_us / 1000.0, 4),
+                    "pct": round((cuda_us / total_us) * 100.0, 2) if total_us > 0 else 0.0,
+                }
+            )
+        return out
+    except Exception:
+        return []
 
 
 def load_solution(solution_json):
@@ -481,9 +600,17 @@ def _validate_case_cuda_graph(case) -> None:
         )
 
 
+def _resolve_profile_smoke(flag, config) -> bool:
+    if flag:
+        return True
+    if isinstance(config, dict) and config.get("profile_smoke"):
+        return True
+    return os.environ.get("E2E_EVAL_PROFILE_SMOKE", "").strip().lower() in ("1", "true", "yes")
+
+
 def _evaluate_worker(task, problem_dir, solution_json, config, out_path, timeout,
                      rank=0, world_size=1, master_port=None, *,
-                     fail_fast=False, max_workloads=None):
+                     fail_fast=False, max_workloads=None, profile_smoke=False):
     import torch
     dist_mod = None
     is_dist = world_size > 1
@@ -492,6 +619,7 @@ def _evaluate_worker(task, problem_dir, solution_json, config, out_path, timeout
                  if line.strip()]
     eff_fail_fast = _resolve_fail_fast(fail_fast, config)
     eff_max_workloads = _resolve_max_workloads(max_workloads, config)
+    eff_profile_smoke = _resolve_profile_smoke(profile_smoke, config)
     if eff_max_workloads is not None:
         workloads = workloads[:eff_max_workloads]
     torch.cuda.set_device(rank)
@@ -564,9 +692,29 @@ def _evaluate_worker(task, problem_dir, solution_json, config, out_path, timeout
             write()
             return 1
 
+        # Proactive static anti-cheat scan (single-stream rule) before running any workload.
+        skip_ac = bool(config.get("skip_anti_cheat_scan", False))
+        allow_ms = bool(getattr(task, "ALLOW_MULTI_STREAM", False) or config.get("allow_multi_stream", False))
+        if not skip_ac and rank == 0:
+            ac_violations = scan_solution_anti_cheat(
+                _solution_source_paths(solution_json),
+                allow_multi_stream=allow_ms,
+            )
+        else:
+            ac_violations = []
+        ac_ok, ac_err = gather_status(
+            not ac_violations,
+            "anti_cheat: " + "; ".join(ac_violations) if ac_violations else "",
+        )
+        if not ac_ok:
+            traces = [_trace(w, "INCORRECT_NUMERICAL", message=ac_err) for w in workloads]
+            write()
+            return 0
+
         ctx = _call_with_dist_kwargs(task.setup, problem_dir, device, rank=rank, world_size=world_size)
         stream = torch.cuda.Stream(device=device)
         aborted_by = None
+        profiled_top_kernels = None
         for w in workloads:
             if is_dist:
                 timed_out_flags = [None] * world_size
@@ -681,19 +829,38 @@ def _evaluate_worker(task, problem_dir, solution_json, config, out_path, timeout
                         aborted_by = (w["uuid"], last_status)
                         break
                     continue
+
+                chain_repeats = max(1, int(getattr(case, "chain_repeats", None) or config.get("chain_repeats", 1)))
+                if chain_repeats > 1:
+                    del g_ref, g_cand, outs
+                    timed_calls = expand_call_chain(case.calls, chain_repeats)
+                    g_ref, _ = _graph(ref_fn, ref_rearm, timed_calls, device, stream,
+                                      dist_barrier=barrier if is_dist else None)
+                    g_cand, outs = _graph(cand_fn, cand_rearm, timed_calls, device, stream,
+                                          dist_barrier=barrier if is_dist else None)
+                    n_timed_calls = len(timed_calls)
+                else:
+                    n_timed_calls = len(case.calls)
+
                 lat, ref_lat, sa, sb = _time_pairs(
-                    g_cand, g_ref, len(case.calls), pairs, warmup,
+                    g_cand, g_ref, n_timed_calls, pairs, warmup,
                     stream=stream if is_dist else None,
                     dist_mod=dist_mod, world_size=world_size,
                 )
                 del g_ref, g_cand, outs
 
                 extra = {
-                    "check": why, "check_graph": why_g, "pairs": pairs, "calls": len(case.calls),
+                    "check": why, "check_graph": why_g, "pairs": pairs,
+                    "calls": len(case.calls), "timed_calls": n_timed_calls,
+                    "chain_repeats": chain_repeats,
                     "world_size": world_size, "cuda_graph": True,
                     "speedup_paired": ref_lat / lat if lat > 0 else None,
                     "cand_p10_p90": [_q(sa, .1), _q(sa, .9)], "ref_p10_p90": [_q(sb, .1), _q(sb, .9)],
                 }
+                if eff_profile_smoke and profiled_top_kernels is None and rank == 0:
+                    profiled_top_kernels = _profile_reference_top_kernels(ref_fn, ref_rearm, case.calls, device)
+                    if profiled_top_kernels:
+                        extra["top_kernels"] = profiled_top_kernels
                 traces.append(_trace(w, "PASSED", lat, ref_lat, extra=extra))
             except _Timeout:
                 raise
@@ -735,7 +902,7 @@ def _evaluate_worker(task, problem_dir, solution_json, config, out_path, timeout
 
 
 def _launch_distributed(world_size, problem_dir, solution_json, config_path, out_path, timeout,
-                        *, fail_fast=False, max_workloads=None):
+                        *, fail_fast=False, max_workloads=None, profile_smoke=False):
     """Spawn `world_size` worker processes re-entering the same eval script (safe for bundled eval.py)."""
     import torch
     avail = torch.cuda.device_count() if torch.cuda.is_available() else 0
@@ -759,6 +926,8 @@ def _launch_distributed(world_size, problem_dir, solution_json, config_path, out
         base_cmd += ["--fail-fast"]
     if max_workloads is not None:
         base_cmd += ["--max-workloads", str(int(max_workloads))]
+    if profile_smoke:
+        base_cmd += ["--profile-smoke"]
 
     procs = []
     deadline = time.time() + float(timeout) + 30.0
@@ -819,22 +988,22 @@ def _launch_distributed(world_size, problem_dir, solution_json, config_path, out
 
 def evaluate(task, problem_dir, solution_json, config, out_path, timeout,
              *, rank=None, world_size=None, master_port=None, config_path=None,
-             fail_fast=False, max_workloads=None):
+             fail_fast=False, max_workloads=None, profile_smoke=False):
     if rank is not None and world_size is not None:
         return _evaluate_worker(
             task, problem_dir, solution_json, config, out_path, timeout,
             rank=int(rank), world_size=int(world_size), master_port=master_port,
-            fail_fast=fail_fast, max_workloads=max_workloads,
+            fail_fast=fail_fast, max_workloads=max_workloads, profile_smoke=profile_smoke,
         )
     req_ws = _required_world_size(task, problem_dir)
     if req_ws > 1:
         return _launch_distributed(
             req_ws, problem_dir, solution_json, config_path, out_path, timeout,
-            fail_fast=fail_fast, max_workloads=max_workloads,
+            fail_fast=fail_fast, max_workloads=max_workloads, profile_smoke=profile_smoke,
         )
     return _evaluate_worker(
         task, problem_dir, solution_json, config, out_path, timeout, rank=0, world_size=1,
-        fail_fast=fail_fast, max_workloads=max_workloads,
+        fail_fast=fail_fast, max_workloads=max_workloads, profile_smoke=profile_smoke,
     )
 
 
@@ -918,6 +1087,11 @@ def main(task, argv=None):
         default=None,
         help="Evaluate only the first N workloads (also via E2E_EVAL_MAX_WORKLOADS=N; for quick pre-freeze smoke checks).",
     )
+    p.add_argument(
+        "--profile-smoke",
+        action="store_true",
+        help="Profile reference.py top CUDA kernels on the first passing workload (also via E2E_EVAL_PROFILE_SMOKE=1) to detect silent fallbacks.",
+    )
     # Internal flags used when coordinator spawns multi-GPU workers
     p.add_argument("--_worker-rank", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("--_world-size", type=int, default=None, help=argparse.SUPPRESS)
@@ -933,9 +1107,11 @@ def main(task, argv=None):
                 task, a.problem_dir, str(sol_path), config, a.output, a.timeout,
                 rank=a._worker_rank, world_size=a._world_size, master_port=a._master_port,
                 config_path=a.config, fail_fast=a.fail_fast, max_workloads=a.max_workloads,
+                profile_smoke=a.profile_smoke,
             )
     return evaluate(
         task, a.problem_dir, a.solution, config, a.output, a.timeout,
         rank=a._worker_rank, world_size=a._world_size, master_port=a._master_port,
         config_path=a.config, fail_fast=a.fail_fast, max_workloads=a.max_workloads,
+        profile_smoke=a.profile_smoke,
     )

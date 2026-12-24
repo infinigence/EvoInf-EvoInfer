@@ -21,7 +21,14 @@ from .extensions import get_hardware, get_optimizer
 from .resources import Cancelled, GpuPool, exclusive_file, recover_process
 from .skills import freeze_skills, stage_skills, verify_skill_manifest
 from .startup import check_agent_commands
-from .blocks import block_key, frozen_task_ids, layer_key, layer_variant_ids, tuning_capabilities
+from .blocks import (
+    amdahl_expected_e2e_speedup,
+    block_key,
+    frozen_task_ids,
+    layer_key,
+    layer_variant_ids,
+    tuning_capabilities,
+)
 from .cell_driver import BENCHMARK_STAGES, CELL_STAGES, stage_seconds
 from .display import format_duration, render_report_markdown, summarize_job
 
@@ -179,6 +186,36 @@ def _decide_result(rows, job_id):
         return read_json(row["result_path"])
     except Exception:
         return None
+
+
+def _block_amdahl_from_rows(block_shares, block_pass_groups, rows, min_block_e2e_gain=0.0):
+    """Compute Amdahl expected E2E speedup once all block jobs in ``block_pass_groups`` are terminal."""
+    if not rows or not block_shares or not block_pass_groups:
+        return None
+    all_jids = [jid for group in block_pass_groups.values() for jid in group]
+    if not all_jids or not all((rows.get(jid) or {}).get("state") in TERMINAL for jid in all_jids):
+        return None
+    speedups = {}
+    for bid, group in block_pass_groups.items():
+        best_sp = None
+        for jid in group:
+            row = rows.get(jid) or {}
+            if row.get("state") != "passed" or not row.get("result_path"):
+                continue
+            try:
+                res = read_json(row["result_path"])
+                gm = (res.get("best") or {}).get("all_geomean")
+                if isinstance(gm, (int, float)) and not isinstance(gm, bool) and gm > 0:
+                    best_sp = max(best_sp or 0.0, float(gm))
+            except Exception:
+                continue
+        if best_sp is not None:
+            speedups[bid] = best_sp
+    summary = amdahl_expected_e2e_speedup(block_shares, speedups)
+    if min_block_e2e_gain and float(min_block_e2e_gain) > 0:
+        summary["min_block_e2e_gain"] = float(min_block_e2e_gain)
+        summary["below_min_block_e2e_gain"] = summary["expected_e2e_speedup"] < float(min_block_e2e_gain)
+    return summary
 
 
 def _expand_review_chain(
@@ -441,6 +478,26 @@ def build_plan(cfg, discoveries=None, baselines=None, rows=None):
                 if review_block and not all_blocks_settled:
                     break
 
+                # Amdahl theoretical E2E gain from passing blocks + optional strong-block fast-track E2E.
+                base_shares = (baselines or {}).get(prefix, {}).get("block_shares") or {}
+                min_block_gain = float((cfg.get("gates") or {}).get("min_block_e2e_gain", 0.0) or 0.0)
+                block_amdahl = _block_amdahl_from_rows(
+                    base_shares, block_pass_groups, rows, min_block_e2e_gain=min_block_gain
+                )
+                ft_e2e = None
+                ft_int = None
+                if (
+                    bool(budget.get("block_fast_track_e2e", False))
+                    and block_amdahl is not None
+                    and block_amdahl["expected_e2e_speedup"] >= float(budget.get("block_fast_track_min_e2e_speedup", 1.03))
+                ):
+                    ft_int = add("integrate.blocks", n, hard=hard, soft=modules)
+                    jobs[-1].update(stage="integrate", track="block_fast_track", block_amdahl=block_amdahl)
+                    ft_rnd = add("round.blocks", n, hard=[discover, baseline, capture, ft_int])
+                    jobs[-1].update(stage="round", commit_job=ft_int, track="block_fast_track")
+                    ft_e2e = add("e2e.blocks", n, hard=[discover, baseline, capture, ft_int, ft_rnd])
+                    jobs[-1].update(stage="e2e", commit_job=ft_int, track="block_fast_track", block_amdahl=block_amdahl)
+
                 # Layer stage(s): single default `layer` when layer_variants is empty, or one
                 # independent `layer.<vid>` cell + review chain per declared heterogeneous variant.
                 composite = {}
@@ -450,6 +507,8 @@ def build_plan(cfg, discoveries=None, baselines=None, rows=None):
                 if not variant_ids:
                     layer_p1 = add("layer", n, hard=hard, soft=modules)
                     jobs[-1].update(pass_no=1, block_pass_groups=block_pass_groups, track="kernel_layer")
+                    if block_amdahl is not None:
+                        jobs[-1]["block_amdahl"] = block_amdahl
                     if review_layer:
                         layer_passes, layer_chain, layers_settled = _expand_review_chain(
                             add, jobs, rows, n, hard, layer_p1,
@@ -1168,13 +1227,17 @@ class Controller:
     def _latest_accepted_integrate(self, layout_name, rows, before_round):
         best_r = None
         for r in range(1, before_round):
-            e2e_row = rows.get(f"{layout_name}.r{r}.e2e", {})
-            commit_id = self._round_commit_job_id(layout_name, r, rows)
-            commit_row = rows.get(commit_id, {})
-            if e2e_row.get("state") == "passed" and commit_row.get("state") == "passed":
-                dec = _e2e_decision(rows, f"{layout_name}.r{r}.e2e") or {}
-                if dec.get("accepted"):
-                    best_r = (r, commit_id)
+            for e2e_id, commit_id in (
+                (f"{layout_name}.r{r}.e2e", self._round_commit_job_id(layout_name, r, rows)),
+                (f"{layout_name}.r{r}.e2e.blocks", f"{layout_name}.r{r}.integrate.blocks"),
+            ):
+                e2e_row = rows.get(e2e_id, {})
+                commit_row = rows.get(commit_id, {})
+                if e2e_row.get("state") == "passed" and commit_row.get("state") == "passed":
+                    dec = _e2e_decision(rows, e2e_id) or {}
+                    if dec.get("accepted"):
+                        best_r = (r, commit_id)
+                        break
         if best_r is not None:
             return Path(rows[best_r[1]]["workspace"])
         return None
@@ -1476,6 +1539,8 @@ class Controller:
                     write_json(request["cell_policy"], self.cfg["cell"])
                 if stage in CELL_STAGES:
                     request["seeds"] = self.seeds(job, rows)
+                if job.get("block_amdahl") is not None:
+                    request["block_amdahl"] = job["block_amdahl"]
                 if job.get("review_job"):
                     rev_res = _decide_result(rows, job["review_job"])
                     if rev_res:
@@ -1822,6 +1887,11 @@ class Controller:
             r["state"] in ("pending", "running", "cancelled", "failed", "blocked")
             for r in rows.values()
         )
+        block_amdahl_reports = {}
+        for job in self.plan:
+            if job.get("block_amdahl") is not None:
+                key = f"{job['layout']}.r{job['round']}"
+                block_amdahl_reports[key] = job["block_amdahl"]
         report = {
             "run_id": self.identity["run_id"],
             "simulated": self.simulate,
@@ -1831,6 +1901,7 @@ class Controller:
             "round_decisions": round_decisions,
             "stage_reviews": stage_reviews,
             "reprofiles": reprofiles,
+            "block_amdahl": block_amdahl_reports,
             "jobs": rows,
         }
         write_json(self.root / "report.json", report)

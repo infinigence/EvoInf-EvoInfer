@@ -260,6 +260,48 @@ def tuning_capabilities(discovered, cfg, baseline=None):
     return caps
 
 
+def amdahl_expected_e2e_speedup(block_shares, block_speedups):
+    """Estimate theoretical end-to-end speedup from rank-local block wins via Amdahl's Law.
+
+    ``expected_e2e_speedup = 1 / (1 - sum_i share_i * max(0, 1 - 1 / speedup_i))``.
+    Also reports per-block E2E contribution and the dominant remaining bottleneck.
+    """
+    saved_share = 0.0
+    per_block = {}
+    dominant = None
+    dominant_rem = -1.0
+    for bid, raw_share in sorted((block_shares or {}).items()):
+        if not isinstance(raw_share, (int, float)) or isinstance(raw_share, bool) or raw_share <= 0:
+            continue
+        share = float(raw_share)
+        raw_sp = (block_speedups or {}).get(bid)
+        sp = (
+            float(raw_sp)
+            if isinstance(raw_sp, (int, float)) and not isinstance(raw_sp, bool) and raw_sp > 0
+            else 1.0
+        )
+        saved = share * max(0.0, 1.0 - (1.0 / sp)) if sp > 1.0 else 0.0
+        rem = share / max(sp, 1.0)
+        saved_share += saved
+        per_block[bid] = {
+            "share": round(share, 6),
+            "speedup": round(sp, 6),
+            "saved_share": round(saved, 6),
+            "remaining_share": round(rem, 6),
+            "e2e_gain_pct": round(saved * 100.0, 3),
+        }
+        if rem > dominant_rem:
+            dominant_rem = rem
+            dominant = bid
+    expected = 1.0 / max(1e-6, 1.0 - min(0.999999, saved_share))
+    return {
+        "expected_e2e_speedup": round(expected, 6),
+        "saved_share": round(saved_share, 6),
+        "per_block": per_block,
+        "dominant_bottleneck": dominant,
+    }
+
+
 def frozen_task_ids(caps, captured, key):
     """Task IDs a tuning request must match.
 
