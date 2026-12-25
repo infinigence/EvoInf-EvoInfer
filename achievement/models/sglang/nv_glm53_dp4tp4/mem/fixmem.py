@@ -267,6 +267,10 @@ class _Filler:
             self.fills[i](self.S[i % len(self.S)])
             return
         if self.pending != i:                       # not prefetched: the forward's first SGLang attention
+            # A CUDA graph replay on ``main`` skips ``after()`` and leaves ``self.done``
+            # pointing at already-signaled events from an earlier eager pass. Clear them
+            # so ``self.side`` synchronizes with ``main`` before overwriting ``S[k]``.
+            self.done = [None] * len(self.S)
             self._issue(i, main)
         main.wait_event(self.ready.pop(i))
         self.pending = i + 1 if (i + 1) in self.fills else None
