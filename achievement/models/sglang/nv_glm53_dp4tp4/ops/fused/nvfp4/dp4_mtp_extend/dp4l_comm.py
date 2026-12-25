@@ -732,6 +732,17 @@ class RsSumF:
                 vq.append((ld_v4_f32_cg(arow + Int64(c * 4)), ld_v4_f32_cg(arow + Int64(c * 4 + 16))))
             vals.append(vq)
         zw = Uint32(0)
+        sw = Uint32(0x80008000)
+        # 1. re-arm this call's gather rows back to -0.0 and fence at .sys scope BEFORE pushing R to peers,
+        # so even when 1-layer CUDA Graph capture freezes host self.lpar onto one GL buffer, a fast peer that
+        # observes our R push and enters the next SeamGatherL can never race with our local GL re-arm stores.
+        if cutlass.const_expr(self.rearm):
+            for q in cutlass.range_constexpr(WORLD):
+                gb = g_loc + (Int64(q) * Int64(M) + Int64(m)) * Int64(HID * 2)
+                for j in cutlass.range_constexpr(VPT):
+                    st_v4(gb + Int64((tid + THREADS * j) * 16), sw, sw, sw, sw)
+            fence_sys()
+        # 2. push partials to peers and re-zero acc
         for q in cutlass.range_constexpr(WORLD):
             for j in cutlass.range_constexpr(VPT):
                 c = (tid + THREADS * j) * 8
@@ -743,13 +754,6 @@ class RsSumF:
                 c = (tid + THREADS * j) * 8
                 st_v4(arows[q] + Int64(c * 4), zw, zw, zw, zw)
                 st_v4(arows[q] + Int64(c * 4 + 16), zw, zw, zw, zw)
-        sw = Uint32(0x80008000)
-        # 2. the call's gather rows back to -0.0
-        if cutlass.const_expr(self.rearm):
-            for q in cutlass.range_constexpr(WORLD):
-                gb = g_loc + (Int64(q) * Int64(M) + Int64(m)) * Int64(HID * 2)
-                for j in cutlass.range_constexpr(VPT):
-                    st_v4(gb + Int64((tid + THREADS * j) * 16), sw, sw, sw, sw)
         # 3. poll this rank's four slots, sum, seam
         row = Int64(m) * Int64(HID * 2)
         ma = rmid.iterator.toint() + row
