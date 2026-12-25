@@ -5,7 +5,15 @@ import math
 import statistics
 from pathlib import Path
 
-from .blocks import SHARE_TOLERANCE, composite_names, validate_block_plan, validate_block_shares
+from .blocks import (
+    SHARE_TOLERANCE,
+    composite_names,
+    layer_key,
+    validate_block_plan,
+    validate_block_shares,
+    validate_layer_plan,
+    validate_layer_variant_shares,
+)
 from .cell_driver import CELL_STAGES
 from .config import DEFAULT_GATES, ROUND_TRACKS, digest
 
@@ -390,10 +398,25 @@ def validate_result(result, request, base):
     if stage == "discover":
         caps = result["capabilities"]
         validate_block_plan(result.get("block_plan"), request)
-        names = composite_names(request["parallel"])
-        require(set(caps) == set(names), "capabilities must be the layer and the declared routes")
-        for name in names:
-            cap = caps[name]
+        layer_plan = result.get("layer_plan")
+        if layer_plan is not None:
+            validate_layer_plan(layer_plan, result.get("block_plan"), request)
+        names = list(composite_names(request["parallel"]))
+        accepted_key_sets = [set(names)]
+        if (
+            layer_plan is not None
+            and len(layer_plan.get("variants") or []) >= 2
+            and not (request["parallel"].get("layer_variants") or [])
+        ):
+            variant_caps = {layer_key(v["id"]) for v in layer_plan["variants"]} | {
+                r["id"] for r in request["parallel"].get("routes", [])
+            }
+            accepted_key_sets.append(variant_caps)
+        require(
+            set(caps) in accepted_key_sets,
+            "capabilities must be the layer (or discovered layer_plan variants) and the declared routes",
+        )
+        for name, cap in caps.items():
             require(
                 type(cap["supported"]) is bool and cap.get("reason"),
                 "invalid capability proof",
@@ -781,6 +804,16 @@ def validate_result(result, request, base):
                 artifact_path(result["share_evidence"], base)
             elif result.get("share_evidence") is not None:
                 artifact_path(result["share_evidence"], base)
+            layer_plan = request.get("layer_plan")
+            static_lv = (request.get("parallel") or {}).get("layer_variants") or []
+            if (
+                isinstance(layer_plan, dict)
+                and len(layer_plan.get("variants") or []) >= 2
+                and not static_lv
+            ):
+                validate_layer_variant_shares(result.get("layer_variant_shares"), layer_plan)
+            elif result.get("layer_variant_shares") is not None and isinstance(layer_plan, dict):
+                validate_layer_variant_shares(result.get("layer_variant_shares"), layer_plan)
             if result.get("step_breakdown") is not None:
                 validate_step_breakdown(result["step_breakdown"], "baseline.step_breakdown")
             req_smoke = bool((request.get("config", {}).get("gates") or {}).get("require_baseline_smoke"))

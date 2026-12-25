@@ -15,7 +15,12 @@ STAGE_INSTRUCTIONS = {
 runtime and actual launch scripts. Identify every attention variant, MoE/dense FFN, every
 decoder layer type and every collective. By default a campaign runs the full operator-to-layer
 pipeline: rank-local operator blocks (attention, MoE, dense FFN) followed by the whole decoder
-layer with its collectives (`layer`). Report `layer` as supported=true by default whenever the
+layer with its collectives (`layer`). When the model has structurally heterogeneous decoder layers
+(different `(blocks, collectives)` signatures — e.g. `kda_moe` vs `mla_moe`/`dsa_moe`, plus a dense
+edge layer like `kda_mlp`) and `parallel.layer_variants` is not pre-declared, emit `layer_plan`
+clustering layers strictly by unique `(blocks, collectives)` signature (keep minor per-layer flags
+such as periodic block-write hooks in `special_flags` instead of creating duplicate-structure
+variants). Report `layer` as supported=true by default whenever the
 model has decoder layers; mark `layer` supported=false ONLY if whole-layer execution is
 structurally impossible or explicitly disabled by experiment hints. Resolve the speculative decoding algorithm the deployment actually executes from source and
 launch flags; a comment or an unused code path is not proof. Also inspect the serving
@@ -365,7 +370,11 @@ STAGE_OUTPUT_CONTRACTS = {
     "discover": """discover: speculation=<the draft algorithm the deployment runs, or 'none'>;
 deployment_contract={immutable settings and provenance}; capabilities={each key the
 decomposition contract below names: {supported:bool,reason:str,source_refs:[file:symbol],
-gpus:int,task_ids:[str]}}.
+gpus:int,task_ids:[str]}}; optional layer_plan={schema_version:1,total_layers?:int,variants:[{id,
+layer_indices?:[int],layer_count:int,blocks:[block_id],collectives:[str],special_flags?:[str],
+instructions?:str,supported:bool,reason:str,source_refs:[file:symbol],gpus:int,task_ids:[str]}]}
+(emit whenever the model has >= 2 structurally distinct decoder layer types so each high-share
+variant gets its own independent layer.<id> task).
 Unsupported is only structural N/A with source proof, never a workaround for a failed task.""",
     "capture": """capture: captures=[{case_id,modules:[{name,phase,rank,dtype,kv_layout,actual_m,padded_m,
 kv_length_min,kv_length_max}]}]; task_contracts={stage:[{task_id,benchmarks_sha,
@@ -384,7 +393,9 @@ Use absolute runnable paths and retain associated deployment environment in arti
 round_ms,accepted_tokens}].""",
     "baseline": """baseline: measurements=[{case_id,comparison_id,quality_passed:true,samples:[sample,...]}],
 optional baseline_smoke={passed:true,checks:[{name,passed:true,detail?}]} (required when
-gates.require_baseline_smoke=true).
+gates.require_baseline_smoke=true),
+optional layer_variant_shares={variant_id:fraction} (REQUIRED when request.layer_plan declares
+>= 2 heterogeneous layer variants and parallel.layer_variants is not pre-declared).
 comparison_id is SHA256 of canonical JSON {case:<entire matrix item>,
 deployment:<request.deployment_contract>}; request.comparison_ids supplies these hashes.
 sample={output_tokens,elapsed_s,throughput,ttft_p99_ms,tpot_p99_ms,peak_memory_gb,
@@ -486,10 +497,30 @@ def layer_variant_instructions(request):
     if request.get("layer_variant"):
         vid = request["layer_variant"]
         matched = None
+        vspec = None
         for v in request["parallel"].get("layer_variants", []):
-            if isinstance(v, dict) and v.get("id") == vid and v.get("instructions"):
-                matched = f"\nLayer variant `{vid}` scope: " + v["instructions"].strip()
+            if isinstance(v, dict) and v.get("id") == vid:
+                vspec = v
                 break
+        if vspec is None:
+            for v in (request.get("layer_plan") or {}).get("variants", []):
+                if isinstance(v, dict) and v.get("id") == vid:
+                    vspec = v
+                    break
+        if isinstance(vspec, dict):
+            details = []
+            if vspec.get("instructions"):
+                details.append(vspec["instructions"].strip())
+            if vspec.get("blocks"):
+                details.append("blocks=" + ", ".join(vspec["blocks"]))
+            if vspec.get("collectives"):
+                details.append("collectives=" + ", ".join(vspec["collectives"]))
+            if vspec.get("layer_count"):
+                details.append(f"layer_count={vspec['layer_count']}")
+            if vspec.get("special_flags"):
+                details.append("special_flags=" + "; ".join(vspec["special_flags"]))
+            if details:
+                matched = f"\nLayer variant `{vid}` scope: " + " | ".join(details)
         parts.append(
             matched
             or f"\nLayer variant `{vid}`: tune ONLY this decoder layer variant and its collectives."
@@ -542,16 +573,30 @@ itself cannot run without peers (then gpus_reason). capabilities has exactly the
 {", ".join(composite_names(request["parallel"]))}: layer is the whole decoder layer with its
 collectives on the full group, starting from the blocks' judged bests; the others are the
 routes this layout declares (config.parallel[].routes), each with supported/reason/gpus/task_ids.
+For heterogeneous architectures (>= 2 distinct decoder layer `(blocks, collectives)` signatures
+such as `kda_moe` vs `mla_moe`/`dsa_moe`, when `parallel.layer_variants` is not pre-declared),
+also return `layer_plan={{schema_version:1,total_layers?,variants:[{{id,layer_indices?,layer_count,
+blocks:[block_id],collectives:[str],special_flags?:[str],instructions?:str,supported,reason,
+source_refs,gpus,task_ids:[one]}}]}}` (max {cfg["decomposition"].get("max_layer_variants", 4)} variants;
+each variant must have a unique `(blocks, collectives)` signature and every supported block must
+appear in at least one variant).
 baseline: profile the real serving path and return block_shares={{block_id: fraction of the step}}
 for every supported block plus share_evidence={{path,sha256}} (trace, method, per-kernel
-attribution). The controller tunes only blocks at >= {selection["min_e2e_share"]:.0%}, at most
-{selection["max_blocks"]}; the rest are tuned inside the layer.
+attribution). When `request.layer_plan` has >= 2 variants, also return
+`layer_variant_shares={{variant_id: fraction of the step}}`; the controller tunes only blocks at
+>= {selection["min_e2e_share"]:.0%} (max {selection["max_blocks"]}) and only layer variants at
+>= {selection.get("min_layer_variant_share", selection["min_e2e_share"]):.0%} (max
+{selection.get("max_layer_variants", cfg["decomposition"].get("max_layer_variants", 4))}), automatically
+skipping tiny edge layer variants (e.g. a single dense layer 0).
 capture: boot the real server ONCE to record 2-3 high-coverage steady-state seed batches across
 >= 3 distinct layers and all ranks, calibrate references against those raw engine recordings, and
 compose all matrix cases + padding workloads offline by slicing/permuting/concatenating those real
 same-phase tensors (never reboot per matrix case and never use torch.randn); module rows carry
 block_id for every tuned block in every case.
-Return ONE task contract per tuned block ('block:<id>', with block_id) and one for 'layer'.
+Return ONE task contract per tuned block ('block:<id>', with block_id) and one per active layer
+capability ('layer' for homogeneous models, or one 'layer:<variant_id>' per selected heterogeneous
+layer variant — never mix distinct attention/FFN layer families into one combined layer task when
+`layer_plan` split them).
 Every contract carries engine_binding=<the block's symbol>, task_md={{path,sha256}},
 task-level additional_md={{path,sha256}} + additional_slots={{task_id,profile_focus,attempt_topics,workload_provenance,keep_threshold,bench_command?}}
 (or legacy agents_md/agents_slots if cell_policy uses agents_template instead of device_doc),
