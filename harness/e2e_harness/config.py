@@ -72,9 +72,16 @@ DEFAULT_GATES = {
     # - baseline_parity_bounds: allowed [min_ratio, max_ratio] between offline baseline_table
     #   latency and serving_profile_ms (when recorded in baseline_table.json).
     # - forbidden_reference_kernels: regexes forbidden in smoke.top_kernels (catches silent fallback).
+    # - require_collective_parity: reject multi-GPU reference tasks whose smoke.top_kernels fall
+    #   back to generic NCCL (ncclDevKernel_*) when live serving uses custom collectives or lacks
+    #   live NCCL confirmation.
+    # - require_multi_gpu_smoke_kernels: require non-empty smoke.top_kernels on non-simulated
+    #   strict multi-GPU tasks (gpus > 1) so collectives & compute kernels are actually audited.
     # - min_block_e2e_gain: advisory Amdahl E2E speedup threshold after blocks finish (0.0 = off).
     "baseline_parity_bounds": [0.5, 2.0],
     "forbidden_reference_kernels": [],
+    "require_collective_parity": True,
+    "require_multi_gpu_smoke_kernels": True,
     "min_block_e2e_gain": 0.0,
     "repeats": 3,
 }
@@ -128,6 +135,10 @@ def normalize_gates(gates):
         raise ValueError("require_baseline_smoke must be a boolean")
     if not isinstance(gates.get("require_layer_seed_inheritance", False), bool):
         raise ValueError("require_layer_seed_inheritance must be a boolean")
+    if not isinstance(gates.get("require_collective_parity", True), bool):
+        raise ValueError("require_collective_parity must be a boolean")
+    if not isinstance(gates.get("require_multi_gpu_smoke_kernels", True), bool):
+        raise ValueError("require_multi_gpu_smoke_kernels must be a boolean")
     bounds = gates.get("baseline_parity_bounds")
     if bounds is not None:
         if (
@@ -155,6 +166,8 @@ def normalize_gates(gates):
             "require_layer_seed_inheritance",
             "baseline_parity_bounds",
             "forbidden_reference_kernels",
+            "require_collective_parity",
+            "require_multi_gpu_smoke_kernels",
         ) or (
             k in OPTIONAL_GATES and v is None
         ):

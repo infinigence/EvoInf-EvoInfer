@@ -27,7 +27,7 @@ description: 开源通用的算子与整层调优任务构建及运维指南 —
 
 1. **粗粒度功能块切分 → 整层流水线（挂载全部块级结果）**：按**通信边界**将模型切分为完整的单卡功能块（例如完整 MoE 块涵盖前投影 + 路由 + 量化 + 路由专家 + 共享专家 + 后投影；完整 Attention 块），而不是把子算子拆碎，以释放跨子算子融合上限。随后将**所有通过的上游 `block.*` 结果**（最优提交与前 K 名候选）只读挂载到整层 `layer` Cell，并在 `ADDITIONAL.md` / `e2etool-seeds/` 中固定引导 `layer` 挑选最优块级内核起步并叠加跨块/通信融合（默认免填 `inherited_seeds.json`，`gates.require_layer_seed_inheritance=false`），最后按需执行组合路线、回接框架与端到端 A/B 验收。框架/Host 层调优（`serving_opt`）默认关闭。
 2. **仅限 `forward()` 计算范围（元数据不在调优范围内）**：算子与整层调优（`block.*`、`layer`、`route`）**仅针对 `forward()` 内部的计算内核与层内集合通信**（Attention、MoE/FFN、Norm、激活、量化、残差与 TP/EP/DP 通信）。推理框架的前向元数据准备、KV/页表规划与跨层 Host 记账**明确不在调优范围内**——只将框架预先准备好的元数据张量作为 `forward()` 只读输入使用。
-3. **Reference 必须忠实于引擎真实路径（严禁制造假加速）**：每个任务的 `reference` 必须复现推理引擎实际的量化计算路径、权重布局与延迟量级。**严禁**把低精度权重反量化后写成慢速 Python 循环，也**严禁**在 `run()` 计时路径中引入原版引擎仅在初始化阶段执行一次的 `workspace.zero_()`、`.contiguous()` 或 `.clone()` 开销。冻结前运行 `eval.py --profile-smoke` 记录 `smoke.json` 中的 `top_kernels`（拦截静默回退内核），并在 `baseline_table.json` 记录 `serving_profile_ms` 以校验离线基线延迟与真实 `r0.baseline` 一致性（`gates.baseline_parity_bounds` 默认 `[0.5, 2.0]`）。
+3. **Reference 必须忠实于引擎真实计算与通信路径（严禁制造假加速与通信降级）**：每个任务的 `reference` 必须复现推理引擎实际的量化计算路径、权重布局、**多卡真实集合通信后端**与延迟量级。**严禁**把低精度权重反量化后写成慢速 Python 循环；在多卡 `layer`/`route` 任务中**严禁**用通用 `dist.all_reduce` / `dist.all_to_all_single`（NCCL `RING_LL`）替代线上真实使用的自定义/融合快通信（如 `k3_ar_fusion`、`all_reduce_low_sm`、`custom_all_reduce`、FlashInfer MNNVL `decode_cp_a2a`——否则离线基线虚高、调优刷通信虚分，且集成易把慢 NCCL 带上线）；也**严禁**在 `run()` 计时路径中引入原版引擎仅在初始化阶段执行一次的 `workspace.zero_()`、`.contiguous()` 或 `.clone()` 开销。冻结前运行 `eval.py --profile-smoke` 记录 `smoke.json` 中的 `top_kernels`（多卡任务强制非空，默认通过 `gates.require_collective_parity` 拦截静默回退内核与未对齐的 `ncclDevKernel_*` 通信降级），并在 `baseline_table.json` 记录 `serving_profile_ms` 以校验离线基线延迟与真实 `r0.baseline` 一致性（`gates.baseline_parity_bounds` 默认 `[0.5, 2.0]`）。
 4. **权重只读按需读取，绝不拷贝**：直接从只读 `<checkpoint>` 挂载按需读取目标 >= 3 个层的权重分片（如通过 `safetensors.safe_open` 与权重索引，仅加载目标层 shard），在 `setup()` 中调用引擎自身后处理函数完成格式转换；严禁将权重拷贝进任务目录、Cell 目录或资产包。
 5. **轻量规范任务资产包（`bench_assets/`）**：将轻量任务资产（`capture/` 稳态录制张量 + 含 sha256 的 `meta.json`、`baselines/` 只读引擎原版参考源码、可选 `references/` 历史最优种子、`docs/` 文档）统一存放于运行级 `request.bench_assets_dir`，并锁定 `benchmarks_sha` 与 `evaluator_sha256`。任何评测运行期间禁止修改共享评测脚本。
 
@@ -121,7 +121,7 @@ description: 开源通用的算子与整层调优任务构建及运维指南 —
 - [ ] Padding 用例严格对齐推理框架真实的 CUDA Graph `capture_bs` 粒度、DP 同步语义与源码核实的填充常量（`0` / `1` / `-1` / scratch 槽位）。
 - [ ] 长上下文 KV 回放在 Attention 与整层任务中均已将稀疏物理 page ID 压缩为稠密逻辑页池（`[0, N_used)` + 零值 scratch page）。
 - [ ] `workload.jsonl` 前 4–6 行已排为最具代表性的 `--quick` 开发子集，且 `timings.csv`（`workload,baseline_ms,sol_ms`）已填好 2 轮基线耗时。
-- [ ] 已运行 `eval.py --profile-smoke` 核实真实生产内核（`top_kernels`），且 `baseline_table.serving_profile_ms` 与真实 `r0.baseline` 偏差在 `gates.baseline_parity_bounds` 内。
+- [ ] 已运行 `eval.py --profile-smoke` 核实真实生产计算与通信内核（`top_kernels`，多卡任务强制非空且无未经核准的 `ncclDevKernel_*` 通信降级），且 `baseline_table.serving_profile_ms` 与真实 `r0.baseline` 偏差在 `gates.baseline_parity_bounds` 内。
 - [ ] Eager 态与轮换输入后的 CUDA Graph 回放均通过冒烟与噪声标定（含只写输出 `NaN` 预填与非零 rank/offset 门控）。
 - [ ] 100% 注入负对照均触发 `INCORRECT_NUMERICAL` 失败。
 - [ ] 已记录并冻结 `TASK.md`（含精确语义与张量/scale 布局）、任务级 `ADDITIONAL.md`、`benchmarks_sha`、`evaluator_sha256` 与 `workload_ids`。

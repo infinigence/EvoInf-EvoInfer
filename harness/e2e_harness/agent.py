@@ -38,7 +38,11 @@ routes being optimized, retain the requested speculation and parallel configurat
 real requests and quality, actual output tokens, TTFT/TPOT, memory, errors and fallback.
 Warm up, use fixed trace/seed/sampling/cache policy and repeat. Save raw client results,
 server flags and environment. This is the reference and profiling anchor. Include prefill,
-decode, scheduler, verify/draft, communication breakdown in raw artifacts.
+decode, scheduler, verify/draft, communication breakdown in raw artifacts, and record
+`live_collective_kernels` (the actual CUDA collective kernel names observed in live serving — e.g.
+custom/MNNVL/multimem collectives such as `k3_ar_fusion` / `all_reduce_low_sm` / `decode_cp_a2a`
+vs generic `ncclDevKernel_*`) in `share_evidence` so `capture` and `integrate` can enforce
+collective parity against live serving.
 When gates.require_baseline_smoke is true (or whenever frozen parity/verifier scripts exist),
 run every frozen correctness/parity/preflight smoke check against this unmodified baseline
 and record baseline_smoke={passed:true, checks:[{name, passed:true, detail?}]} so contract
@@ -130,6 +134,18 @@ MANDATORY ENGINE-FAITHFUL REFERENCE & PRECISION GATE CONTRACT:
     or `.clone()` operations inside `run()` that the stock engine performs only once at init/setup,
     and cross-check block baselines against the whole-layer reference so optimizers never chase
     phantom speedups that vanish on integration.
+  - **Engine-faithful collectives in multi-GPU `layer`/`route` references (anti-NCCL-downgrade)**:
+    For every multi-GPU task (`gpus > 1`), `reference.py` MUST execute the serving engine's actual
+    production collective backend (e.g. `k3_ar_fusion` / `all_reduce_low_sm` / `custom_all_reduce` /
+    FlashInfer MNNVL `decode_cp_a2a_alltoall` / NVSHMEM / multimem push-plane). **NEVER** substitute
+    generic `torch.distributed.all_reduce` or `dist.all_to_all_single` (NCCL `RING_LL`) when live
+    serving (`r0.baseline`) uses custom/fused collectives — doing so artificially inflates the
+    offline layer baseline (letting tuning score phantom wins by switching back to MNNVL) and risks
+    shipping slow NCCL collectives into production on integration. Always run
+    `eval.py --profile-smoke` and record non-empty `smoke.top_kernels` on every multi-GPU task;
+    `task_contract.py` rejects unexpected `ncclDevKernel_*` fallbacks unless live `r0.baseline`
+    actually observed NCCL (or `smoke.nccl_expected_in_serving=true` + `collective_parity_note` is
+    explicitly justified).
 - **MoE top-k routing-flip decoupling for multi-layer gates**: In multi-layer / whole-layer tasks
   containing discrete MoE top-k routing, BF16/FP16 ULP-level differences (e.g. matrix retiling or
   collective reduction order) can flip occasional near-tie expert assignments and spike single-row
@@ -179,7 +195,10 @@ Return task_contracts for every supported capability, including all layer varian
   build cross-block / collective fusion on top.
 - Tune ONLY forward-pass compute and collectives inside the decoder layer (attention, MoE/FFN,
   norms, residuals, activations, quantization, DP/TP/EP collectives, scratch aliasing, streams,
-  and producer/consumer ordering). Cross-layer host/serving metadata preparation, page-table
+  and producer/consumer ordering). Preserve or improve EVERY live serving collective (attention AR,
+  MoE AR, DCP/EP A2A) — NEVER degrade any collective back to generic `dist.all_reduce` /
+  `dist.all_to_all_single` (NCCL `RING_LL`) when the engine uses faster custom/MNNVL/multimem
+  collectives. Cross-layer host/serving metadata preparation, page-table
   bookkeeping, and planner setup are OUT OF SCOPE for operator/layer tuning — do NOT move or
   rewrite serving-framework metadata/bookkeeping outside the forward compute boundary.
 - If `gates.require_layer_seed_inheritance=true` is explicitly enabled, also record
@@ -196,6 +215,13 @@ existing forward metadata tensors unchanged (do NOT rewrite framework metadata p
 bookkeeping or insert redundant per-layer metadata rebuilds inside plugin forward wrappers).
 Compose speculation separately. Use shape/dtype/parallel predicates and native fallback outside
 supported cases. Preserve prefill, ragged/padded decode, dummy autotune and unsupported shapes.
+**Mandatory collective-parity audit before committing**: inspect EVERY collective call inside any
+vendored `layer`/`route` kernel (attention TP all-reduce, MoE TP/EP all-reduce, DCP/EP all-to-all).
+NEVER ship a vendored `dist.all_reduce` or `dist.all_to_all_single` (generic NCCL) on the hot path
+when the stock serving engine (`Arm A`) uses faster custom collectives (e.g. `k3_ar_fusion`,
+`all_reduce_low_sm`, `custom_all_reduce`, FlashInfer MNNVL `decode_cp_a2a_alltoall`); wire the
+engine's native fast collective or a strictly faster fused collective for every collective seam
+and record `collective_audit={passed:true, downgraded_to_generic_nccl:false, collectives:[...]}`.
 Test numerics, multiple layers, communication, KV/state rollback and memory. Record route
 counters, source submissions, weight ownership, fallback predicates and rollback flags. Commit
 the integrated candidate. Never change benchmark datasets, acceptance limits or the original
@@ -530,9 +556,11 @@ Every contract carries engine_binding=<the block's symbol>, task_md={{path,sha25
 task-level additional_md={{path,sha256}} + additional_slots={{task_id,profile_focus,attempt_topics,workload_provenance,keep_threshold,bench_command?}}
 (or legacy agents_md/agents_slots if cell_policy uses agents_template instead of device_doc),
 and recipe_evidence with precision, workload, dump, smoke, noise and baseline_table, each {{path,sha256}}:
-- smoke: {{passed:true, workloads:[every workload id], top_kernels?:[{{name,self_cuda_ms,pct}}]}}
+- smoke: {{passed:true, workloads:[every workload id], top_kernels:[{{name,self_cuda_ms,pct}}]}}
   from the frozen evaluator scoring an identity candidate (run with `--profile-smoke` to record
-  reference top CUDA kernels and prove the quantized production path ran with no silent fallback);
+  reference top CUDA kernels and prove the quantized production compute + real collective path ran
+  with no silent fallback; REQUIRED non-empty for multi-GPU `gpus > 1` tasks, and unexpected
+  `ncclDevKernel_*` fallbacks are rejected when live serving uses custom collectives);
   a harness that cannot run unchanged is not a task.
 - noise: {{runs:>=2, per_workload:{{id: relative run-to-run spread}}, keep_threshold}} from running the
   baseline as the candidate at least twice; keep_threshold must be at least the p90 spread.

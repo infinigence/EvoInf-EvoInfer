@@ -155,7 +155,7 @@ def _solution_source_paths(solution_json):
     return paths
 
 
-def _profile_reference_top_kernels(fn, rearm, calls, device, top_k=5):
+def _profile_reference_top_kernels(fn, rearm, calls, device, top_k=10):
     """Best-effort CUDA kernel profile of reference.py during --profile-smoke to catch silent fallbacks."""
     try:
         import torch

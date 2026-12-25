@@ -41,15 +41,20 @@ tuning cells (`block.*`, `layer`, `route`) for large-model inference.
    Serving-framework metadata preparation, KV/page-table planning, and cross-layer host bookkeeping
    are **explicitly out of scope** — consume already-prepared metadata tensors as read-only inputs
    to `forward()`.
-3. **Engine-faithful quantized reference (anti-fake-speedup & latency/kernel parity)**: Every
-   task's `reference` must run the serving engine's actual quantized execution path, weight layout,
-   and latency profile. **Never** replace quantized production kernels with a slow dequantized
-   Python reference loop, and **never** insert extra per-call `workspace.zero_()`, `.contiguous()`,
-   or `.clone()` calls inside `run()` that the stock serving engine only executes once during
-   setup. During capture smoke validation, run `eval.py --profile-smoke` to record `top_kernels`
-   in `smoke.json` (blocking silent fallback kernels) and record `serving_profile_ms` in
-   `baseline_table.json` to prove offline baseline latency matches live `r0.baseline` within
-   `gates.baseline_parity_bounds` (default `[0.5, 2.0]`).
+3. **Engine-faithful quantized reference & collectives (anti-fake-speedup & latency/kernel parity)**:
+   Every task's `reference` must run the serving engine's actual quantized execution path, weight
+   layout, **production collective backend** (for multi-GPU `layer`/`route` tasks), and latency
+   profile. **Never** replace quantized production kernels with a slow dequantized Python reference
+   loop, **never** substitute generic `dist.all_reduce` / `dist.all_to_all_single` (NCCL `RING_LL`)
+   in a multi-GPU `layer` reference when live serving uses custom/fused collectives (such as
+   `k3_ar_fusion`, `all_reduce_low_sm`, `custom_all_reduce`, or FlashInfer MNNVL `decode_cp_a2a` —
+   doing so inflates offline baselines and risks shipping slow NCCL on integration), and **never**
+   insert extra per-call `workspace.zero_()`, `.contiguous()`, or `.clone()` calls inside `run()`
+   that the stock serving engine only executes once during setup. During capture smoke validation,
+   run `eval.py --profile-smoke` to record `top_kernels` in `smoke.json` (mandatory on multi-GPU
+   tasks; blocks silent compute and NCCL collective fallbacks via `gates.require_collective_parity`)
+   and record `serving_profile_ms` in `baseline_table.json` to prove offline baseline latency
+   matches live `r0.baseline` within `gates.baseline_parity_bounds` (default `[0.5, 2.0]`).
 4. **Read-only weights read on demand, never copied**: Load ONLY the target >= 3 layers' weight
    shards on demand directly from the read-only `<checkpoint>` mount (e.g., via `safetensors.safe_open`
    and the checkpoint index) and apply the engine's own post-load weight transform in `setup()`.
@@ -315,7 +320,7 @@ development subset):
 - [ ] Padded workloads match the serving framework's actual CUDA-graph `capture_bs` granularity, DP-gather semantics, and source-verified fill constants (`0` / `1` / `-1` / scratch slot).
 - [ ] Long-context KV replay compacts sparse physical page IDs into a dense pool (`[0, N_used)` + zero scratch page) in **both** attention and whole-layer tasks.
 - [ ] `workload.jsonl` orders the leading 4–6 lines as the representative `--quick` dev subset; `timings.csv` (`workload,baseline_ms,sol_ms`) is pre-filled from 2x baseline runs.
-- [ ] `eval.py --profile-smoke` verified real production kernels (`top_kernels`), and `baseline_table.serving_profile_ms` matches live `r0.baseline` within `gates.baseline_parity_bounds`.
+- [ ] `eval.py --profile-smoke` verified real production compute and collective kernels (`top_kernels`, mandatory non-empty on multi-GPU tasks; zero unapproved `ncclDevKernel_*` collective downgrades), and `baseline_table.serving_profile_ms` matches live `r0.baseline` within `gates.baseline_parity_bounds`.
 - [ ] Smoke & noise runs pass on both eager and rotated CUDA-graph replay (with write-only `NaN` pre-fill and non-zero rank/offset gate when applicable).
 - [ ] 100% of injected negative controls fail with `INCORRECT_NUMERICAL`.
 - [ ] `TASK.md` (with exact semantics & tensor/scale layouts), task-level `ADDITIONAL.md`, `benchmarks_sha`, `evaluator_sha256`, and `workload_ids` are recorded and frozen.

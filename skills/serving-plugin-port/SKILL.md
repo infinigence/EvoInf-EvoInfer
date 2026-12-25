@@ -142,7 +142,12 @@ under concurrency-1 greedy decoding.
      inside custom `forward()` wrappers); return `None` (clean fallback) for unsupported modes,
      row counts, autotune dummy calls, dtypes, or non-contiguous tensors.
    - Rank-local ops preserve the engine's collectives; whole-layer ops execute their
-     collectives in the exact same stream order.
+     collectives in the exact same stream order and **must pass a collective-parity audit**
+     before committing: inspect every collective call inside vendored `layer`/`route` code and
+     never leave a generic `dist.all_reduce` / `dist.all_to_all_single` (NCCL `RING_LL`) on the
+     hot path when the stock serving engine uses faster custom collectives (e.g. `k3_ar_fusion`,
+     `all_reduce_low_sm`, `custom_all_reduce`, FlashInfer MNNVL `decode_cp_a2a_alltoall`). Bind
+     the engine's native fast collective (or a verified faster fused collective) at every seam.
 4. **Batch-size gating & CUDA-graph pre-compile**: Support minimum-width gating
    (`<PREFIX>_MIN_BS`) to fall back on tiny widths when needed; pre-compile every captured
    graph width eagerly with realistic inputs before CUDA-graph capture begins (never trigger

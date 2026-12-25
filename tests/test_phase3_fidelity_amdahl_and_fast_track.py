@@ -16,9 +16,10 @@ sys.path.insert(0, str(ROOT / "harness"))
 from e2e_harness.blocks import amdahl_expected_e2e_speedup
 from e2e_harness.config import load_config, write_json
 from e2e_harness.engine import Controller, build_plan
+from e2e_harness.evidence import _check_integrate_collective_audit
 from e2e_harness.hiker.bench_core import expand_call_chain, scan_solution_anti_cheat
 from e2e_harness.mock import MockBackend, demo_config
-from e2e_harness.task_contract import validate_task_contract
+from e2e_harness.task_contract import _check_collective_fidelity, validate_task_contract
 
 
 def _ref(path: Path) -> dict:
@@ -113,6 +114,160 @@ class CaptureFidelityGateTests(unittest.TestCase):
                 table={"unit": "us", "per_workload": {"w1": 210.0, "w2": 220.0}, "serving_profile_ms": 0.20},
             )
             validate_task_contract(contract, "block:moe", req, td)
+
+    def test_multi_gpu_collective_fidelity_blocks_nccl_downgrade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            # Build a fake passed r0.baseline dependency with custom collectives (no NCCL).
+            share_p = td / "share_evidence.json"
+            share_p.write_text(
+                json.dumps(
+                    {
+                        "live_collective_kernels": [
+                            "k3_ar_all_reduce_low_sm_kernel",
+                            "flashinfer_decode_cp_a2a_alltoall",
+                        ]
+                    }
+                )
+            )
+            base_res_p = td / "baseline_result.json"
+            base_res_p.write_text(json.dumps({"share_evidence": _ref(share_p)}))
+
+            # 1. Multi-GPU layer running generic NCCL without live confirmation -> rejected.
+            contract, req = self._build_flexible_contract(
+                td,
+                smoke={
+                    "passed": True,
+                    "workloads": ["w1", "w2"],
+                    "world_size": 8,
+                    "top_kernels": [
+                        {"name": "ncclDevKernel_AllReduce_Sum_bf16_RING_LL", "self_cuda_ms": 0.18, "pct": 24.6}
+                    ],
+                },
+                table={"unit": "ms", "per_workload": {"w1": 0.30, "w2": 0.32}},
+            )
+            contract["gpus"] = 8
+            with self.assertRaisesRegex(ValueError, "without live serving NCCL confirmation"):
+                validate_task_contract(contract, "layer", req, td)
+
+            # 2. Contradicts live r0.baseline custom collectives -> rejected even with nccl_expected_in_serving=True.
+            contract, req = self._build_flexible_contract(
+                td,
+                smoke={
+                    "passed": True,
+                    "workloads": ["w1", "w2"],
+                    "world_size": 8,
+                    "nccl_expected_in_serving": True,
+                    "collective_parity_note": "pretending nccl is used",
+                    "top_kernels": [
+                        {"name": "ncclDevKernel_AllReduce_Sum_bf16_RING_LL", "self_cuda_ms": 0.18, "pct": 24.6}
+                    ],
+                },
+                table={"unit": "ms", "per_workload": {"w1": 0.30, "w2": 0.32}},
+            )
+            contract["gpus"] = 8
+            req["dependencies"] = {
+                "tp8.r0.baseline": {"stage": "baseline", "result_path": str(base_res_p)}
+            }
+            with self.assertRaisesRegex(ValueError, "contradicting live serving custom collective"):
+                validate_task_contract(contract, "layer", req, td)
+
+            # 3. Real custom collectives in offline reference -> passes!
+            contract, req = self._build_flexible_contract(
+                td,
+                smoke={
+                    "passed": True,
+                    "workloads": ["w1", "w2"],
+                    "world_size": 8,
+                    "top_kernels": [
+                        {"name": "all_reduce_push_res_kernel", "self_cuda_ms": 0.03, "pct": 10.0},
+                        {"name": "decode_cp_a2a_alltoall_kernel", "self_cuda_ms": 0.02, "pct": 7.0},
+                    ],
+                },
+                table={"unit": "ms", "per_workload": {"w1": 0.24, "w2": 0.25}, "serving_profile_ms": 0.2468},
+            )
+            contract["gpus"] = 8
+            req["dependencies"] = {
+                "tp8.r0.baseline": {"stage": "baseline", "result_path": str(base_res_p)}
+            }
+            validate_task_contract(contract, "layer", req, td)
+
+            # 4. Live baseline genuinely uses NCCL -> offline NCCL passes!
+            nccl_share_p = td / "share_nccl.json"
+            nccl_share_p.write_text(
+                json.dumps({"top_kernels_bs4": [{"name": "ncclDevKernel_AllReduce_Sum_bf16_RING_LL"}]})
+            )
+            nccl_res_p = td / "baseline_nccl.json"
+            nccl_res_p.write_text(json.dumps({"share_evidence": _ref(nccl_share_p)}))
+            contract, req = self._build_flexible_contract(
+                td,
+                smoke={
+                    "passed": True,
+                    "workloads": ["w1", "w2"],
+                    "world_size": 8,
+                    "top_kernels": [
+                        {"name": "ncclDevKernel_AllReduce_Sum_bf16_RING_LL", "self_cuda_ms": 0.18, "pct": 24.6}
+                    ],
+                },
+                table={"unit": "ms", "per_workload": {"w1": 0.30, "w2": 0.32}},
+            )
+            contract["gpus"] = 8
+            req["dependencies"] = {
+                "tp8.r0.baseline": {"stage": "baseline", "result_path": str(nccl_res_p)}
+            }
+            validate_task_contract(contract, "layer", req, td)
+
+            # 5. Explicit justification without contradicting custom baseline -> passes!
+            contract, req = self._build_flexible_contract(
+                td,
+                smoke={
+                    "passed": True,
+                    "workloads": ["w1", "w2"],
+                    "world_size": 8,
+                    "nccl_expected_in_serving": True,
+                    "collective_parity_note": "Stock deployment disables custom AR and runs NCCL RING_LL.",
+                    "top_kernels": [
+                        {"name": "ncclDevKernel_AllReduce_Sum_bf16_RING_LL", "self_cuda_ms": 0.18, "pct": 24.6}
+                    ],
+                },
+                table={"unit": "ms", "per_workload": {"w1": 0.30, "w2": 0.32}},
+            )
+            contract["gpus"] = 8
+            validate_task_contract(contract, "layer", req, td)
+
+            # 6. Strict non-simulated multi-GPU task with empty top_kernels -> rejected.
+            with self.assertRaisesRegex(ValueError, "requires non-empty smoke.top_kernels"):
+                _check_collective_fidelity(
+                    {"passed": True, "workloads": ["w1", "w2"], "top_kernels": []},
+                    {"task_id": "E2E/layer", "gpus": 8},
+                    "layer",
+                    {"simulate": False, "capabilities": {}},
+                    {"require_multi_gpu_smoke_kernels": True, "require_collective_parity": True},
+                    flexible=False,
+                )
+
+    def test_integrate_collective_audit_rejects_nccl_downgrade(self):
+        # Clean audit passes
+        _check_integrate_collective_audit(
+            {
+                "collective_audit": {"passed": True, "downgraded_to_generic_nccl": False},
+                "routes": [{"name": "layer", "collective_audit": {"passed": True, "downgraded_to_generic_nccl": False}}],
+            }
+        )
+        # Downgraded to generic NCCL -> rejected
+        with self.assertRaisesRegex(ValueError, "downgraded_to_generic_nccl=true"):
+            _check_integrate_collective_audit(
+                {
+                    "routes": [
+                        {"name": "layer", "collective_audit": {"passed": True, "downgraded_to_generic_nccl": True}}
+                    ]
+                }
+            )
+        # Failed collective audit -> rejected
+        with self.assertRaisesRegex(ValueError, "collective_audit.passed is false"):
+            _check_integrate_collective_audit(
+                {"collective_audit": {"passed": False, "reason": "attn AR fell back to dist.all_reduce"}}
+            )
 
 
 class BenchCoreFidelityAndAntiCheatTests(unittest.TestCase):

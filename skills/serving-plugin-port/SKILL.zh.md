@@ -82,7 +82,7 @@ description: 开源通用的推理框架外部插件开发与算子集成指南 
 3. **适配器绑定（仅限 `forward()` 计算范围）**：
    - 绑定期直接引用引擎后处理后的权重（必要时 `.detach()`），严格断言 shape、dtype、连续性与 scale 布局，并全 rank 同序调用一次 `prepare`。
    - 热路径严格保持原模块的入参与返回契约；原样复用框架已准备好的前向元数据张量（**不改写**框架元数据规划/记账逻辑，也**不在**自定义 `forward()` 包装内额外重复构造每层元数据）；遇到不支持的 mode、行数、autotune 空跑、dtype 或非连续张量一律返回 `None` 平滑回退。
-   - 单卡算子保留框架集合通信；整层算子按相同 stream 顺序接管整层通信。
+   - 单卡算子保留框架集合通信；整层算子按相同 stream 顺序接管整层通信，并在提交前**强制做集合通信对账审计**：逐一检查引入的整层 kernel 内所有通信调用，严禁在原版引擎已使用快通信（如 `k3_ar_fusion`、`all_reduce_low_sm`、`custom_all_reduce`、FlashInfer MNNVL `decode_cp_a2a_alltoall`）时于热路径残留慢速 `dist.all_reduce` / `dist.all_to_all_single`（NCCL `RING_LL`），必须接回引擎原生快通信或严格更快的融合通信。
 4. **Batch 门控与 CUDA Graph 预编译**：支持小宽度门控（`<PREFIX>_MIN_BS` 以下回退原生）；所有需捕获的 graph 宽度必须在 CUDA Graph 捕获前使用真实输入 eager 预编译完成（严禁在图捕获中触发首次编译）。
 5. **权重布局与显存控制**：关闭仅用于离线评测的冗余权重副本；如使用权重重排，必须在 `load_weights` 阶段释放原权重副本并做逐 bit 等价校验。
 6. **强制真机起服冒烟验证（< 10 分钟）**：**严禁仅凭离线单测就宣告集成完成。** 在提交或结束 `integrate` 之前，必须使用候选最终 `launch_argv` 在完整并行布局下真实拉起推理服务，确认健康接口返回 `200`、真实 decode/verify 请求正常响应，且路由计数显示 `served > 0`、无绑定期异常（如跨内核模块符号缺失或 `@staticmethod`/`@classmethod` 适配器绑定错误等仅在全 rank 真机绑定时才暴露的胶水 bug）。同时确认 `<PREFIX>_ROUTE_CHECK=1` 在所有目标层和模式触发、CUDA Graph 捕获与回放无死锁、显存峰值在预算内、关闭回退开关能干净恢复原生行为、满并发突发能平滑排空至各小宽度，随后转入 `serving-plugin-testing`。

@@ -41,6 +41,13 @@ ADDITIONAL_SLOTS = (
 DEFAULT_DEVICE_SECTIONS = ("Environment", "GPU", "Profiling")
 SEEDS_DIR = "dataset/references/e2etool-seeds"
 TASK_ROLES = ("precision", "workload", "dump", "smoke", "noise", "baseline_table")
+GENERIC_NCCL_KERNEL_RE = re.compile(r"\bnccl(?:Dev)?Kernel_", re.IGNORECASE)
+CUSTOM_COLLECTIVE_KERNEL_RE = re.compile(
+    r"(?:k3_ar|all_reduce_low_sm|all_reduce_push|push_plane|multimem|mnnvl|"
+    r"custom_ar|custom_all_?reduce|decode_cp_a2a|nvshmem|symm_mem|mscclpp|"
+    r"triton_.*all_?reduce|flashinfer.*(?:alltoall|all_?reduce|a2a))",
+    re.IGNORECASE,
+)
 
 
 def pct(fraction):
@@ -287,19 +294,90 @@ def _check_cuda_graph_smoke(smoke, tid):
             )
 
 
+def _extract_kernel_names(entries):
+    names = []
+    if not isinstance(entries, (list, tuple)):
+        return names
+    for entry in entries:
+        if isinstance(entry, str) and entry.strip():
+            names.append(entry.strip())
+        elif isinstance(entry, dict) and entry.get("name"):
+            names.append(str(entry["name"]).strip())
+    return names
+
+
+def _collect_live_kernel_strings(doc):
+    """Extract live CUDA/collective kernel names from a baseline result or share_evidence JSON."""
+    names = []
+    if not isinstance(doc, dict):
+        return names
+    for k, v in doc.items():
+        kl = str(k).lower()
+        if any(tok in kl for tok in ("top_kernel", "collective_kernel", "live_collective")):
+            if isinstance(v, list):
+                names.extend(_extract_kernel_names(v))
+            elif isinstance(v, dict):
+                for sub_k, sub_v in v.items():
+                    if isinstance(sub_v, list):
+                        names.extend(_extract_kernel_names(sub_v))
+                    elif isinstance(sub_k, str) and sub_k.strip():
+                        names.append(sub_k.strip())
+            elif isinstance(v, str) and v.strip():
+                names.append(v.strip())
+        elif kl == "collective_backend" and isinstance(v, str) and v.strip():
+            names.append(v.strip())
+        elif "collective_sub_breakdown" in kl and isinstance(v, dict):
+            for sub_k in v.keys():
+                if isinstance(sub_k, str) and sub_k.strip():
+                    names.append(sub_k.strip())
+    return names
+
+
+def _baseline_live_collective_info(request):
+    """Inspect passed baseline dependencies (best-effort) for live serving collective kernels."""
+    names = []
+    deps = (request or {}).get("dependencies") or {}
+    for job_id, row in deps.items():
+        if not isinstance(row, dict):
+            continue
+        if not (str(job_id).endswith(".baseline") or row.get("stage") == "baseline"):
+            continue
+        res_path = row.get("result_path")
+        if not res_path:
+            continue
+        try:
+            res_p = Path(res_path)
+            if not res_p.is_file():
+                continue
+            res_doc = json.loads(res_p.read_text())
+        except Exception:
+            continue
+        names.extend(_collect_live_kernel_strings(res_doc))
+        se = res_doc.get("share_evidence")
+        se_path = se.get("path") if isinstance(se, dict) else (se if isinstance(se, str) else None)
+        if se_path:
+            try:
+                sp = Path(se_path)
+                if sp.is_file():
+                    names.extend(_collect_live_kernel_strings(json.loads(sp.read_text())))
+            except Exception:
+                pass
+    live_nccl = [n for n in names if GENERIC_NCCL_KERNEL_RE.search(n)]
+    live_custom = [n for n in names if CUSTOM_COLLECTIVE_KERNEL_RE.search(n)]
+    return {
+        "live_kernels": names,
+        "live_nccl": live_nccl,
+        "live_custom": live_custom,
+        "live_has_nccl": bool(live_nccl),
+        "live_has_custom_collective": bool(live_custom),
+    }
+
+
 def _check_smoke_kernels(smoke, tid, gates):
     """Reject silent reference fallbacks (e.g. quantized op silently falling back to Triton BF16)."""
     if not isinstance(smoke, dict):
         return
-    top_kernels = smoke.get("top_kernels")
-    if not top_kernels:
-        return
-    names = []
-    for entry in top_kernels:
-        if isinstance(entry, str):
-            names.append(entry)
-        elif isinstance(entry, dict) and entry.get("name"):
-            names.append(str(entry["name"]))
+    names = _extract_kernel_names(smoke.get("top_kernels"))
     if not names:
         return
 
@@ -322,6 +400,91 @@ def _check_smoke_kernels(smoke, tid, gates):
             raise ValueError(
                 f"{tid}: reference smoke top_kernels {names[:5]} matched none of required_kernels {required}; "
                 "reference.py may have silently fallen back to a non-production path"
+            )
+
+
+def _check_collective_fidelity(smoke, contract, stage_key, request, gates, *, flexible=False):
+    """Prevent multi-GPU layer/route reference.py from downgrading custom serving collectives to generic NCCL.
+
+    If live serving runs fast custom/MNNVL/multimem collectives (e.g. k3_ar_fusion, all_reduce_low_sm,
+    decode_cp_a2a_alltoall) while offline reference.py uses generic `dist.all_reduce` / `dist.all_to_all_single`
+    (`ncclDevKernel_*`), the offline layer baseline is artificially inflated and tuning/integration can
+    ship slow NCCL collectives into production serving.
+    """
+    if not isinstance(smoke, dict):
+        return
+    gpus = contract.get("gpus")
+    if gpus is None:
+        gpus = smoke.get("world_size")
+    if gpus is None:
+        cap = (request or {}).get("capabilities", {}).get(stage_key, {})
+        gpus = cap.get("gpus")
+    try:
+        gpus_int = int(gpus) if gpus is not None else 1
+    except (TypeError, ValueError):
+        gpus_int = 1
+    if gpus_int <= 1:
+        return
+
+    names = _extract_kernel_names(smoke.get("top_kernels"))
+    simulated = bool((request or {}).get("simulate")) or bool(smoke.get("simulated"))
+    if (
+        not flexible
+        and not simulated
+        and gates.get("require_multi_gpu_smoke_kernels", True)
+        and not names
+    ):
+        raise ValueError(
+            f"{tid if (tid := contract.get('task_id', stage_key)) else stage_key}: "
+            f"multi-GPU task (gpus={gpus_int}) requires non-empty smoke.top_kernels from "
+            "`eval.py --profile-smoke` to prove real production compute and collective kernels ran "
+            "(no silent generic NCCL or eager fallback)"
+        )
+
+    if not gates.get("require_collective_parity", True) or not names:
+        return
+
+    tid = contract.get("task_id", stage_key)
+    nccl_hits = [n for n in names if GENERIC_NCCL_KERNEL_RE.search(n)]
+    if not nccl_hits:
+        return
+
+    # Collect live serving collective signals from smoke metadata and r0.baseline evidence.
+    live_info = _baseline_live_collective_info(request)
+    smoke_live = _extract_kernel_names(smoke.get("live_collective_kernels"))
+    backend_hint = str(smoke.get("collective_backend") or "").strip()
+    if backend_hint:
+        smoke_live.append(backend_hint)
+    smoke_live_nccl = [n for n in smoke_live if GENERIC_NCCL_KERNEL_RE.search(n)]
+    smoke_live_custom = [n for n in smoke_live if CUSTOM_COLLECTIVE_KERNEL_RE.search(n)]
+
+    live_has_nccl = live_info["live_has_nccl"] or bool(smoke_live_nccl)
+    live_custom = live_info["live_custom"] + smoke_live_custom
+    live_has_custom = bool(live_custom)
+
+    if live_has_custom and not live_has_nccl:
+        raise ValueError(
+            f"{tid}: multi-GPU reference smoke.top_kernels executed generic NCCL kernel(s) {nccl_hits[:3]}, "
+            f"contradicting live serving custom collective(s) {live_custom[:3]} (with no live NCCL observed). "
+            "Wire the serving engine's real production collective path (e.g. k3_ar_fusion / custom_all_reduce / "
+            "MNNVL A2A) into reference.py instead of substituting `dist.all_reduce` / `dist.all_to_all_single`."
+        )
+
+    if not live_has_nccl:
+        justified = (
+            smoke.get("nccl_expected_in_serving") is True
+            and isinstance(smoke.get("collective_parity_note"), str)
+            and bool(smoke["collective_parity_note"].strip())
+        )
+        if not justified:
+            raise ValueError(
+                f"{tid}: multi-GPU reference smoke.top_kernels executed generic NCCL kernel(s) {nccl_hits[:3]} "
+                "without live serving NCCL confirmation. Multi-GPU `layer`/`route` reference.py MUST reuse "
+                "the serving engine's actual production collectives (never substitute `dist.all_reduce` / "
+                "`dist.all_to_all_single` when live serving uses custom/MNNVL/multimem collectives). "
+                "If live serving genuinely runs generic NCCL for this collective, record live NCCL kernels "
+                "in r0.baseline share_evidence or set `smoke.nccl_expected_in_serving=true` with a non-empty "
+                "`smoke.collective_parity_note`."
             )
 
 
@@ -406,6 +569,9 @@ def validate_task_contract(contract, stage_key, request, base):
             smoke_data = _json(roles["smoke"], base)
             _check_cuda_graph_smoke(smoke_data, tid)
             _check_smoke_kernels(smoke_data, tid, cfg.get("gates") or {})
+            _check_collective_fidelity(
+                smoke_data, contract, stage_key, request, cfg.get("gates") or {}, flexible=True
+            )
         if "baseline_table" in roles:
             _check_baseline_latency_parity(_json(roles["baseline_table"], base), workloads, tid, cfg.get("gates") or {})
         if "precision" in roles:
@@ -427,6 +593,9 @@ def validate_task_contract(contract, stage_key, request, base):
     )
     _check_cuda_graph_smoke(smoke, tid)
     _check_smoke_kernels(smoke, tid, cfg.get("gates") or {})
+    _check_collective_fidelity(
+        smoke, contract, stage_key, request, cfg.get("gates") or {}, flexible=False
+    )
     noise = _json(roles["noise"], base)
     per = noise.get("per_workload", {})
     require(
