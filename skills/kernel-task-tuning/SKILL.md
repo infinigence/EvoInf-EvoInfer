@@ -26,15 +26,19 @@ tuning cells (`block.*`, `layer`, `route`) for large-model inference.
 
 ## 1. Core Principles
 
-1. **Coarse-grained functional block decomposition -> layer pipeline**: Partition blocks along
-   **communication boundaries** into complete rank-local functional blocks (e.g., full MoE block
-   covering front projection + router + quant + routed experts + shared expert + back projection;
-   full attention block) rather than tiny fragmented sub-ops, so kernel agents can fuse across
-   sub-operator boundaries. Then mount **all passing `block.*` results** into the **whole decoder
-   layer including collectives (`layer`)** (via `ADDITIONAL.md` / `e2etool-seeds/`) so `layer`
-   selects and composes the best block kernels and adds cross-block/collective fusion on top,
-   followed by optional composite routes, integration, and matched end-to-end A/B testing.
-   Framework/host tuning (`serving_opt`) stays disabled unless explicitly opted in.
+1. **Coarse-grained functional block decomposition -> heterogeneous layer pipeline**: Partition blocks
+   along **communication boundaries** into complete rank-local functional blocks (e.g., full MoE
+   block covering front projection + router + quant + routed experts + shared expert + back
+   projection; full attention block) rather than tiny fragmented sub-ops, so kernel agents can fuse
+   across sub-operator boundaries. For heterogeneous models with >= 2 structurally distinct decoder
+   layer `(blocks, collectives)` signatures (e.g. `kda_moe` vs `mla_moe`/`dsa_moe`, plus a dense
+   edge layer like `kda_mlp`), emit `layer_plan` in `r0.discover` and measure
+   `layer_variant_shares` in `r0.baseline` so high-share variants automatically expand into
+   independent `layer.<variant>` tasks (each mounting only its matching upstream `block.*` winners
+   via `ADDITIONAL.md` / `e2etool-seeds/`) while tiny edge layers are skipped and minor per-layer
+   flags stay in `special_flags`. Followed by optional composite routes, integration, and matched
+   end-to-end A/B testing. Framework/host tuning (`serving_opt`) stays disabled unless explicitly
+   opted in.
 2. **Forward-compute-only scope (no metadata optimization)**: Operator and layer tuning (`block.*`,
    `layer`, `route`) covers **only** forward-pass compute kernels and in-layer collectives
    (attention, MoE/FFN, norms, activations, quantization, residuals, TP/EP/DP collectives).

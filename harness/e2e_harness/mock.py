@@ -71,22 +71,44 @@ class MockBackend:
                     "quality": "fixture",
                 },
             )
-            out["block_plan"] = {
-                "schema_version": 1,
-                "blocks": [
-                    {
-                        "id": bid,
-                        "operations": [f"fixture:{symbol}"],
-                        "engine_binding": {"symbol": symbol, "call": "fixture(rows) -> rows"},
-                        "supported": True,
-                        "reason": "CPU fixture block",
-                        "source_refs": ["fixture:source"],
-                        "gpus": 1,
-                        "task_ids": [f"fixture-{bid}"],
-                    }
-                    for bid, (symbol, _share) in FIXTURE_BLOCKS.items()
-                ],
-            }
+            sim_auto_lp = req["config"].get("simulate_auto_layer_plan")
+            if isinstance(sim_auto_lp, dict):
+                sim_blocks = sim_auto_lp.get("blocks") or FIXTURE_BLOCKS
+                out["block_plan"] = {
+                    "schema_version": 1,
+                    "blocks": [
+                        {
+                            "id": bid,
+                            "operations": [f"fixture:{symbol}"],
+                            "engine_binding": {"symbol": symbol, "call": "fixture(rows) -> rows"},
+                            "supported": True,
+                            "reason": "CPU fixture block",
+                            "source_refs": ["fixture:source"],
+                            "gpus": 1,
+                            "task_ids": [f"fixture-{bid}"],
+                        }
+                        for bid, (symbol, _share) in sim_blocks.items()
+                    ],
+                }
+                if sim_auto_lp.get("layer_plan"):
+                    out["layer_plan"] = sim_auto_lp["layer_plan"]
+            else:
+                out["block_plan"] = {
+                    "schema_version": 1,
+                    "blocks": [
+                        {
+                            "id": bid,
+                            "operations": [f"fixture:{symbol}"],
+                            "engine_binding": {"symbol": symbol, "call": "fixture(rows) -> rows"},
+                            "supported": True,
+                            "reason": "CPU fixture block",
+                            "source_refs": ["fixture:source"],
+                            "gpus": 1,
+                            "task_ids": [f"fixture-{bid}"],
+                        }
+                        for bid, (symbol, _share) in FIXTURE_BLOCKS.items()
+                    ],
+                }
         elif stage == "capture":
             out["captures"] = [
                 {
@@ -492,11 +514,19 @@ class MockBackend:
             elif stage == "e2e_full":
                 out["acceptance"] = {"suite": "full", "final": True}
             if stage == "baseline":
+                sim_auto_lp = req["config"].get("simulate_auto_layer_plan")
                 if req.get("block_plan") is not None:
-                    out["block_shares"] = {b: share for b, (_s, share) in FIXTURE_BLOCKS.items()}
+                    if isinstance(sim_auto_lp, dict) and sim_auto_lp.get("blocks"):
+                        out["block_shares"] = {
+                            b: share for b, (_s, share) in sim_auto_lp["blocks"].items()
+                        }
+                    else:
+                        out["block_shares"] = {b: share for b, (_s, share) in FIXTURE_BLOCKS.items()}
                     profile = folder / "block-shares.json"
                     write_json(profile, {"simulated": True, "shares": out["block_shares"]})
                     out["share_evidence"] = ref(profile)
+                if isinstance(sim_auto_lp, dict) and sim_auto_lp.get("layer_variant_shares"):
+                    out["layer_variant_shares"] = dict(sim_auto_lp["layer_variant_shares"])
                 if (req.get("config", {}).get("gates") or {}).get("require_baseline_smoke"):
                     out["baseline_smoke"] = {
                         "passed": True,

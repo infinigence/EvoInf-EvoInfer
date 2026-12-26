@@ -24,9 +24,11 @@ from .startup import check_agent_commands
 from .blocks import (
     amdahl_expected_e2e_speedup,
     block_key,
+    effective_layer_variant_ids,
     frozen_task_ids,
     layer_key,
     layer_variant_ids,
+    layer_variant_spec,
     tuning_capabilities,
 )
 from .cell_driver import BENCHMARK_STAGES, CELL_STAGES, stage_seconds
@@ -408,8 +410,9 @@ def build_plan(cfg, discoveries=None, baselines=None, rows=None):
         capture = add("capture", hard=[discover, baseline])
         discovered = discoveries.get(prefix)
         if not discovered or prefix not in baselines:
-            # Operator blocks are chosen from the baseline's measured shares.
+            # Operator blocks and auto-discovered layer variants are chosen from baseline shares.
             continue
+        variant_ids = effective_layer_variant_ids(layout, discovered)
         previous = []
         accepted_rounds = []
         round_commit_jobs = {}
@@ -554,13 +557,24 @@ def build_plan(cfg, discoveries=None, baselines=None, rows=None):
                         active_variants = list(variant_ids)
                     for vid in active_variants:
                         ckey = layer_key(vid)
+                        vspec = layer_variant_spec(layout, discovered, vid)
+                        v_blocks = (
+                            set(vspec["blocks"])
+                            if isinstance(vspec, dict) and vspec.get("blocks")
+                            else None
+                        )
+                        variant_pass_groups = (
+                            {bid: pids for bid, pids in block_pass_groups.items() if bid in v_blocks}
+                            if v_blocks is not None
+                            else block_pass_groups
+                        )
                         lp1 = add(f"layer.{vid}", n, hard=hard, soft=modules)
                         jobs[-1].update(
                             stage="layer",
                             layer_variant=vid,
                             contract_key=ckey,
                             pass_no=1,
-                            block_pass_groups=block_pass_groups,
+                            block_pass_groups=variant_pass_groups,
                             track="kernel_layer",
                         )
                         if review_layer:
@@ -571,7 +585,11 @@ def build_plan(cfg, discoveries=None, baselines=None, rows=None):
                                 max_passes=max_layer_passes,
                                 track="kernel_layer",
                                 extra_review={"layer_variant": vid, "contract_key": ckey},
-                                extra_pass={"layer_variant": vid, "contract_key": ckey, "block_pass_groups": block_pass_groups},
+                                extra_pass={
+                                    "layer_variant": vid,
+                                    "contract_key": ckey,
+                                    "block_pass_groups": variant_pass_groups,
+                                },
                             )
                             if not settled:
                                 layers_settled = False
@@ -1013,7 +1031,7 @@ class Controller:
                 )
                 baselines[name] = read_json(row["result_path"])
         self.caps = {
-            name: tuning_capabilities(found, self.cfg, baselines.get(name))
+            name: tuning_capabilities(found, self.cfg, baselines.get(name), layout=self.layouts[name])
             for name, found in discoveries.items()
         }
         self.plan = build_plan(self.cfg, discoveries, baselines, rows)
@@ -1064,7 +1082,7 @@ class Controller:
             winner = self._best_passing_job(prev_passes, rows)
             sources.append(winner or prev_base)
         pass_groups_by_winner = {}
-        if job["stage"] == "layer" and job.get("block_pass_groups"):
+        if job["stage"] == "layer" and job.get("block_pass_groups") is not None:
             for pass_ids in job["block_pass_groups"].values():
                 winner = self._best_passing_job(pass_ids, rows)
                 if winner and winner not in sources:
@@ -1328,7 +1346,9 @@ class Controller:
                 if serving_opt_enabled
                 else ["kernel_layer", "compose"]
             ),
-            "layer_variants": list(layer_variant_ids(layout)),
+            "layer_variants": list(
+                effective_layer_variant_ids(layout, self.lookup(rows, job, "discover"))
+            ),
             "correctness_mode": self.cfg["gates"].get("correctness_mode", "strict"),
             "remaining_wall_seconds": max(0, int(self.deadline - time.time())),
             "estimated_next_round_seconds": cell_est,
@@ -1530,6 +1550,7 @@ class Controller:
                     "pass_no": job.get("pass_no", 1),
                     "correctness_mode": self.cfg["gates"].get("correctness_mode", "strict"),
                     "block_plan": discovered.get("block_plan") if discovered else None,
+                    "layer_plan": discovered.get("layer_plan") if discovered else None,
                     "block_id": job.get("block_id"),
                     "layer_variant": job.get("layer_variant"),
                     "route_id": job.get("route_id"),

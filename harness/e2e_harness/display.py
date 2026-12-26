@@ -142,10 +142,13 @@ def summarize_job(job, row, *, run_root=None, decisions=None, rows=None, now=Non
 
     if stage == "discover":
         blocks = [b.get("id") for b in (res.get("block_plan") or {}).get("blocks") or [] if isinstance(b, dict) and b.get("id")]
+        lvars = [v.get("id") for v in (res.get("layer_plan") or {}).get("variants") or [] if isinstance(v, dict) and v.get("id")]
         spec = res.get("speculation")
         parts = []
         if blocks:
             parts.append("blocks: " + ", ".join(blocks))
+        if len(lvars) >= 2:
+            parts.append("layers: " + ", ".join(lvars))
         if spec:
             parts.append(f"spec={_shorten(spec, 28)}")
         return elapsed, _shorten("; ".join(parts) or "discovered") + adopted_tag

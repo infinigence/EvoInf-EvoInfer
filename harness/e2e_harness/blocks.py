@@ -43,6 +43,9 @@ def normalize_blocks(cfg):
     limit = decomposition.setdefault("max_blocks", 8)
     if type(limit) is not int or not 1 <= limit <= 32:
         raise ValueError("decomposition.max_blocks must be 1..32")
+    max_lv = decomposition.setdefault("max_layer_variants", 4)
+    if type(max_lv) is not int or not 1 <= max_lv <= 16:
+        raise ValueError("decomposition.max_layer_variants must be 1..16")
     selection = cfg.setdefault("selection", {})
     threshold = selection.setdefault("min_e2e_share", 0.05)
     if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
@@ -52,6 +55,14 @@ def normalize_blocks(cfg):
     tuned = selection.setdefault("max_blocks", 4)
     if type(tuned) is not int or not 1 <= tuned <= limit:
         raise ValueError("selection.max_blocks must be 1..decomposition.max_blocks")
+    lv_threshold = selection.setdefault("min_layer_variant_share", threshold)
+    if isinstance(lv_threshold, bool) or not isinstance(lv_threshold, (int, float)):
+        raise ValueError("selection.min_layer_variant_share must be a number")
+    if not 0 <= lv_threshold < 1:
+        raise ValueError("selection.min_layer_variant_share must be in [0, 1)")
+    tuned_lv = selection.setdefault("max_layer_variants", max_lv)
+    if type(tuned_lv) is not int or not 1 <= tuned_lv <= max_lv:
+        raise ValueError("selection.max_layer_variants must be 1..decomposition.max_layer_variants")
 
 
 def normalize_layer_variants(layout):
@@ -94,6 +105,35 @@ def layer_variant_ids(layout):
     """Variant IDs for heterogeneous layouts, or () for the default single `layer` stage."""
     variants = layout.get("layer_variants") or []
     return tuple(v["id"] if isinstance(v, dict) else v for v in variants)
+
+
+def effective_layer_variants(layout, discovered=None):
+    """Return declared static layer_variants when configured, otherwise auto-discovered
+    heterogeneous layer_plan variants (when >= 2 distinct structural variants exist)."""
+    static = (layout or {}).get("layer_variants") or []
+    if static:
+        return list(static)
+    plan = (discovered or {}).get("layer_plan") if isinstance(discovered, dict) else None
+    variants = (plan or {}).get("variants") if isinstance(plan, dict) else None
+    if isinstance(variants, list) and len(variants) >= 2:
+        return list(variants)
+    return []
+
+
+def effective_layer_variant_ids(layout, discovered=None):
+    """Variant IDs from static config or auto-discovered heterogeneous layer_plan, else ()."""
+    return tuple(
+        v["id"] if isinstance(v, dict) else v
+        for v in effective_layer_variants(layout, discovered)
+    )
+
+
+def layer_variant_spec(layout, discovered, vid):
+    """Return the variant dict for `vid` from static config or discovered layer_plan, or None."""
+    for v in effective_layer_variants(layout, discovered):
+        if isinstance(v, dict) and v.get("id") == vid:
+            return v
+    return None
 
 
 def normalize_layer_archetypes(layout):
@@ -194,6 +234,218 @@ def validate_block_plan(plan, request):
     return plan
 
 
+def validate_layer_plan(plan, block_plan, request):
+    """Validate optional auto-discovered heterogeneous decoder layer plan from r0.discover.
+
+    Clustering rule: variants are partitioned strictly by structural signature
+    ``(sorted(blocks), sorted(collectives))`` so heterogeneous layer families (e.g. ``kda_moe``
+    vs ``mla_moe`` / ``dsa_moe``) get independent tuning tasks while minor per-layer flags
+    (e.g. periodic AttnRes write layers) stay inside the same variant via ``special_flags``.
+    """
+    from .evidence import require
+
+    require(isinstance(plan, dict) and plan.get("schema_version") == 1, "layer_plan v1 required")
+    variants = plan.get("variants")
+    limit = (request.get("config", {}).get("decomposition") or {}).get("max_layer_variants", 4)
+    require(
+        isinstance(variants, list) and 0 < len(variants) <= limit,
+        f"layer_plan has {len(variants) if isinstance(variants, list) else 0} variants; "
+        f"1..{limit} structural decoder layer variants expected",
+    )
+    total_layers = plan.get("total_layers")
+    if total_layers is not None:
+        require(
+            type(total_layers) is int and total_layers >= 1,
+            "layer_plan.total_layers must be a positive integer",
+        )
+    known_blocks = {b["id"] for b in (block_plan or {}).get("blocks", [])}
+    supported_blocks = {b["id"] for b in (block_plan or {}).get("blocks", []) if b.get("supported")}
+    world = request["parallel"]["world_size"]
+
+    seen_ids = set()
+    seen_sigs = {}
+    seen_layer_indices = set()
+    seen_task_ids = set()
+    covered_blocks = set()
+    total_count = 0
+
+    for idx, v in enumerate(variants):
+        require(isinstance(v, dict), f"layer_plan.variants[{idx}] must be an object")
+        vid = v.get("id", "")
+        require(
+            isinstance(vid, str)
+            and bool(re.fullmatch(r"[a-z0-9_]+", vid))
+            and vid not in seen_ids
+            and vid not in ("block", "layer", "route"),
+            f"layer_plan variant id {vid!r} must be unique, lowercase and path-safe",
+        )
+        seen_ids.add(vid)
+
+        v_blocks = v.get("blocks")
+        require(
+            isinstance(v_blocks, list)
+            and bool(v_blocks)
+            and all(isinstance(b, str) and b in known_blocks for b in v_blocks)
+            and len(v_blocks) == len(set(v_blocks)),
+            f"layer_plan variant {vid!r}: blocks must be a non-empty list of unique block_plan IDs "
+            f"(known={sorted(known_blocks)})",
+        )
+        covered_blocks.update(v_blocks)
+
+        v_colls = v.get("collectives")
+        require(
+            isinstance(v_colls, list)
+            and all(isinstance(c, str) and bool(c.strip()) for c in v_colls)
+            and len(v_colls) == len(set(v_colls)),
+            f"layer_plan variant {vid!r}: collectives must be a list of unique non-empty strings",
+        )
+
+        sig = (tuple(sorted(v_blocks)), tuple(sorted(v_colls)))
+        if sig in seen_sigs:
+            raise ValueError(
+                f"layer_plan variants {seen_sigs[sig]!r} and {vid!r} share identical structural "
+                f"signature (blocks={list(sig[0])}, collectives={list(sig[1])}); keep minor "
+                "per-layer flags in special_flags instead of splitting identical layer structures"
+            )
+        seen_sigs[sig] = vid
+
+        indices = v.get("layer_indices")
+        count = v.get("layer_count")
+        if indices is not None:
+            require(
+                isinstance(indices, list)
+                and bool(indices)
+                and all(type(i) is int and i >= 0 for i in indices)
+                and len(indices) == len(set(indices)),
+                f"layer_plan variant {vid!r}: layer_indices must be unique non-negative ints",
+            )
+            overlap = seen_layer_indices & set(indices)
+            require(
+                not overlap,
+                f"layer_plan variant {vid!r} overlaps layer_indices {sorted(overlap)[:5]} with another variant",
+            )
+            if total_layers is not None:
+                oob = [i for i in indices if i >= total_layers]
+                require(
+                    not oob,
+                    f"layer_plan variant {vid!r} has out-of-range layer_indices {oob[:5]} >= total_layers={total_layers}",
+                )
+            seen_layer_indices.update(indices)
+            if count is None:
+                count = len(indices)
+            else:
+                require(
+                    type(count) is int and count == len(indices),
+                    f"layer_plan variant {vid!r}: layer_count ({count}) != len(layer_indices) ({len(indices)})",
+                )
+        else:
+            require(
+                type(count) is int and count >= 1,
+                f"layer_plan variant {vid!r}: layer_count must be a positive integer",
+            )
+        total_count += count
+
+        if v.get("special_flags") is not None:
+            sf = v["special_flags"]
+            require(
+                isinstance(sf, list) and all(isinstance(s, str) and bool(s.strip()) for s in sf),
+                f"layer_plan variant {vid!r}: special_flags must be a list of non-empty strings",
+            )
+        if v.get("instructions") is not None:
+            require(
+                isinstance(v["instructions"], str) and bool(v["instructions"].strip()),
+                f"layer_plan variant {vid!r}: instructions must be non-empty text",
+            )
+
+        require(
+            type(v.get("supported")) is bool and bool(v.get("reason")) and bool(v.get("source_refs")),
+            f"layer_plan variant {vid!r} needs supported, reason, and source_refs",
+        )
+        if v["supported"]:
+            require(
+                type(v.get("gpus")) is int and 0 < v["gpus"] <= world,
+                f"layer_plan variant {vid!r} has an invalid GPU requirement",
+            )
+            tids = v.get("task_ids")
+            require(
+                isinstance(tids, list)
+                and len(tids) == 1
+                and isinstance(tids[0], str)
+                and bool(tids[0].strip()),
+                f"layer_plan variant {vid!r} must map to exactly one task_id (one cell per variant)",
+            )
+            require(
+                tids[0] not in seen_task_ids,
+                f"layer_plan variant {vid!r} reuses duplicate task_id {tids[0]!r}",
+            )
+            seen_task_ids.add(tids[0])
+
+    if total_layers is not None:
+        require(
+            total_count == total_layers,
+            f"layer_plan layer_count sum ({total_count}) != total_layers ({total_layers}); "
+            "every decoder layer must belong to exactly one variant",
+        )
+    missing_blocks = sorted(supported_blocks - covered_blocks)
+    require(
+        not missing_blocks,
+        f"layer_plan omits supported block(s) {missing_blocks} from block_plan; "
+        "include every heterogeneous decoder layer variant",
+    )
+    require(any(v["supported"] for v in variants), "layer_plan has no supported layer variant")
+    return plan
+
+
+def validate_layer_variant_shares(shares, layer_plan):
+    from .evidence import require
+
+    supported = {v["id"] for v in layer_plan["variants"] if v["supported"]}
+    require(isinstance(shares, dict), "baseline layer_variant_shares must map variant id -> share")
+    require(
+        set(shares) == supported,
+        "baseline layer_variant_shares must cover exactly the supported layer variants: missing "
+        f"{sorted(supported - set(shares))}, unknown {sorted(set(shares) - supported)}",
+    )
+    for vid, share in shares.items():
+        require(
+            not isinstance(share, bool)
+            and isinstance(share, (int, float))
+            and math.isfinite(share)
+            and 0 <= share <= 1,
+            f"layer variant share for {vid} must be a fraction in [0, 1]",
+        )
+    require(
+        sum(shares.values()) <= 1 + SHARE_TOLERANCE,
+        f"layer variant shares sum to {sum(shares.values()):.3f}; a step cannot exceed 100%",
+    )
+
+
+def select_layer_variants(variants, shares, min_share, max_tuned):
+    """Return {layer:<vid>: capability}; low-share layer variants (e.g. a single dense layer 0)
+    are automatically skipped instead of spending a multi-hour whole-layer cell on them."""
+    ranked = sorted(
+        (v for v in variants if v["supported"]),
+        key=lambda v: (-shares[v["id"]], v["id"]),
+    )
+    eligible = [v["id"] for v in ranked if shares[v["id"]] >= min_share]
+    tuned = set(eligible[:max_tuned])
+    caps = {}
+    for v in variants:
+        cap = {**v}
+        if v["supported"]:
+            share = shares[v["id"]]
+            cap["e2e_share"] = share
+            if v["id"] not in tuned:
+                cap["supported"] = False
+                cap["reason"] = (
+                    f"e2e share {share:.2%} below selection threshold {min_share:.0%}; left native"
+                    if share < min_share
+                    else f"e2e share {share:.2%} outside the top {max_tuned} layer variants"
+                )
+        caps[layer_key(v["id"])] = cap
+    return caps
+
+
 def validate_block_shares(shares, plan):
     from .evidence import require
 
@@ -244,8 +496,9 @@ def select_blocks(blocks, shares, min_share, max_tuned):
     return caps
 
 
-def tuning_capabilities(discovered, cfg, baseline=None):
-    """Composite capabilities plus, once the baseline has passed, one entry per block."""
+def tuning_capabilities(discovered, cfg, baseline=None, layout=None):
+    """Composite capabilities plus, once the baseline has passed, one entry per block
+    (and per auto-discovered heterogeneous layer variant when static layer_variants is empty)."""
     caps = dict(discovered["capabilities"])
     if baseline is not None:
         selection = cfg["selection"]
@@ -257,6 +510,26 @@ def tuning_capabilities(discovered, cfg, baseline=None):
                 selection["max_blocks"],
             )
         )
+        static_variants = (layout or {}).get("layer_variants") or []
+        layer_plan = discovered.get("layer_plan")
+        if (
+            not static_variants
+            and isinstance(layer_plan, dict)
+            and len(layer_plan.get("variants") or []) >= 2
+            and isinstance(baseline.get("layer_variant_shares"), dict)
+        ):
+            caps.pop("layer", None)
+            caps.update(
+                select_layer_variants(
+                    layer_plan["variants"],
+                    baseline["layer_variant_shares"],
+                    selection.get("min_layer_variant_share", selection["min_e2e_share"]),
+                    selection.get(
+                        "max_layer_variants",
+                        (cfg.get("decomposition") or {}).get("max_layer_variants", 4),
+                    ),
+                )
+            )
     return caps
 
 
