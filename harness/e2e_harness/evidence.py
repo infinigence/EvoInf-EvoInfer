@@ -238,6 +238,26 @@ def validate_baseline_smoke(smoke, label="baseline.baseline_smoke"):
 MATRIX_STAGES = ("capture", "round", "baseline", "e2e", "e2e_full")
 
 
+def _check_integrate_collective_audit(result):
+    """Reject integrated routes that explicitly report downgrading serving collectives to generic NCCL."""
+    audits = []
+    if isinstance(result.get("collective_audit"), dict):
+        audits.append(("result", result["collective_audit"]))
+    for idx, route in enumerate(result.get("routes") or []):
+        if isinstance(route, dict) and isinstance(route.get("collective_audit"), dict):
+            audits.append((route.get("name") or f"routes[{idx}]", route["collective_audit"]))
+    for label, audit in audits:
+        require(
+            audit.get("downgraded_to_generic_nccl") is not True,
+            f"integrate {label}: collective_audit reports downgraded_to_generic_nccl=true; "
+            "bind the serving engine's native fast collective instead of generic dist.all_reduce/all_to_all_single",
+        )
+        require(
+            audit.get("passed") is not False,
+            f"integrate {label}: collective_audit.passed is false ({audit.get('reason', 'collective parity failed')})",
+        )
+
+
 def _validate_commit_stage(result, stage):
     """Shared trust-boundary check for any stage that produces a runnable committed candidate."""
     require(result.get("correctness_passed") is True, f"{stage} correctness failed")
@@ -614,6 +634,8 @@ def validate_result(result, request, base):
                 result.get("routes"),
                 "integration must record enabled routes and fallback predicates",
             )
+        if ((request.get("config") or {}).get("gates") or {}).get("require_collective_parity", True):
+            _check_integrate_collective_audit(result)
     elif stage == "round":
         require(
             result.get("correctness_passed") is True,

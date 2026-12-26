@@ -93,7 +93,7 @@ precision_contract = {"evaluator_sha256": sha256(<op>/eval.py), "gate": {...}, "
 ## 5. 常见运维坑点
 
 - **离线评测容器（`--network none`）与只读种子目录挂载**：提前在评测镜像中打好所需编译内核，或通过宿主机只读额外挂载（`HIKER_EXTRA_RO_MOUNTS`）与 `PATH` 前置直接共享宿主机推理环境；同时务必确认 **`workload.jsonl` 引用的所有外部录制种子/workload 目录**均已配置进隔离评测守护进程（`hiker-gpud`）的 `HIKER_EXTRA_RO_MOUNTS`（或统一只读 `<workloads>` 挂载根目录），否则即便 `capture` 校验通过，进入 EvoKernel 调优 Cell 的 `prepare_baseline` 或 cell 内 dev 评测仍会因容器内看不到宿主机路径而报 `FileNotFoundError`。**推荐做法**：在启动 `hiker-gpud` 时就将 `<experiment>/runs` 纳入 `HIKER_EXTRA_RO_MOUNTS`（与 `--allow <experiment>/runs` 对齐），或直接把种子张量存放在冻结 op 目录内，避免 `capture` 结束后还要重启守护进程。
-- **多卡任务（整层通信）**：在 `definition.json` 中声明 `"gpus": N`（开发态 GPU 运行加 `--gpus N`），评测器会通过集合通信后端拉起 `N` 个 rank worker 并逐 rank 核验数值正确性。
+- **多卡任务（整层通信）**：在 `definition.json` 中声明 `"gpus": N`（开发态 GPU 运行加 `--gpus N`），评测器会通过集合通信后端拉起 `N` 个 rank worker 并逐 rank 核验数值正确性。`reference.py` 必须接入推理引擎线上真实的生产通信后端（如 `k3_ar_fusion` / `custom_all_reduce` / MNNVL A2A），严禁图省事替换成通用 `dist.all_reduce` / `dist.all_to_all_single`，并运行 `eval.py --profile-smoke` 让 `smoke.top_kernels` 校验无静默 NCCL 降级。
 - **严禁按 `tensor.data_ptr()` 缓存标量 `layer_id`**：GPU 缓存分配器在循环测试/校准中会复用临时张量的显存地址，导致深层静默别名到浅层权重；应直接传递 Python `int`。
 - **回放任务必须压缩稀疏物理 KV page ID 并从框架源码核对 Padding 常量**：严禁按物理 ID 直接分配 `pages.max() + 1` 大小的 KV pool（长上下文下单层组可占数十 GiB 并触发页表越界）。在**单卡 Attention 与多卡整层任务中均直接复用**打包器自动内嵌的 `e2e_harness.hiker.replay_utils`（`build_dense_page_map`、`compact_kv_pool`、`clamp_dp_padded_requests`、`check_rows_rel_l2`、`check_valid_selection_overlap`），并根据推理框架真实 CUDA Graph 捕获粒度与 warmup/replay 源码传入对应的 `pad_seq_len` / `pad_token_loc`（绝不猜测 `0` / `1` / `-1`）。
 - **超时设置**：`per_workload_timeout` 需覆盖整次 `eval.py` 进程（含权重加载与全部 workload）。

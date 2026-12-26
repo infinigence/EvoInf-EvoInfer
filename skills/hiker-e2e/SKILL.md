@@ -197,7 +197,10 @@ Validate on a leased GPU inside the evaluation image before freezing:
   so newly captured `r0.capture` seed tensors are readable without restarting `hiker-gpud`.
 - **Multi-GPU tasks (whole-layer collectives)**: Declare `"gpus": N` in `definition.json`
   (and pass `--gpus N` in dev GPU runs). The evaluator spawns `N` rank workers over the
-  collective backend and verifies numerical correctness on every rank.
+  collective backend and verifies numerical correctness on every rank. Always wire the serving
+  engine's real production collective backend (e.g. `k3_ar_fusion` / `custom_all_reduce` /
+  MNNVL A2A) into `reference.py` rather than generic `dist.all_reduce` / `dist.all_to_all_single`,
+  and run `eval.py --profile-smoke` so `smoke.top_kernels` verifies no silent NCCL downgrade.
 - **Never memoize scalar `layer_id` by `tensor.data_ptr()`**: GPU caching allocators reuse
   addresses across temporary tensors during calibration and testing, silently aliasing
   deeper layers onto an earlier layer's weights. Pass a Python `int` directly.

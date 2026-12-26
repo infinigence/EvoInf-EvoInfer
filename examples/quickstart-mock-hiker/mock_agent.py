@@ -358,7 +358,18 @@ def main():
                 },
                 "workload": {"cases": cases, "distributions": 5},
                 "dump": {"cases": cases, "layers": [3, 27, 52], "phase": "steady_decode"},
-                "smoke": {"passed": True, "workloads": cases},
+                "smoke": {
+                    "passed": True,
+                    "workloads": cases,
+                    "top_kernels": (
+                        [
+                            {"name": "flashinfer_moe_fp4_kernel", "self_cuda_ms": 0.14, "pct": 62.0},
+                            {"name": "custom_all_reduce_push_kernel", "self_cuda_ms": 0.04, "pct": 18.0},
+                        ]
+                        if gpus > 1
+                        else [{"name": f"prod_{key.replace(':', '_')}_kernel", "self_cuda_ms": 0.10, "pct": 85.0}]
+                    ),
+                },
                 "noise": {
                     "runs": 2,
                     "per_workload": {c: noise_val for c in cases},
