@@ -638,10 +638,10 @@ class UpFused:
 
         if cutlass.const_expr(self.lamport):
             # the data is the flag: all 192 threads of every CTA poll their share of this rank's h_next copy (chunk
-            # (bm * 2 + sp) * 192 + tidx + k * 21504 of the N x 448 chunks; bs <= 48: at most 8 each)
+            # (bm * 2 + sp) * 192 + tidx + k * 21504 of the N x 896 chunks; bs <= 48: at most 16 each)
             poll_stride = M_TILES * SPLITS * 192
             ks.poll_landed(Int64(hn_loc.toint()), (bm * SPLITS + sp) * 192 + tidx, Int32(poll_stride),
-                           bs * 8 * (HIDDEN // 8), 8)
+                           bs * 8 * (HIDDEN // 8), 16)
 
         cute.arch.sync_threads()
         if warp_idx == 0:

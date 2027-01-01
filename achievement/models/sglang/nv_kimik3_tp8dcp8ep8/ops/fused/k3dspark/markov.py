@@ -47,7 +47,7 @@ def _select_tokens(slots: Int64, s: Int32, epoch: Int32, bs: Int32, tidx: Int32,
     """Threads b < bs: poll the eight ranks' entries of step s for request b, pick the global best, store it to
     shared prev[b] (int32) and, if write, to tokens[b, s] (int64)."""
     if tidx < bs:
-        tag = (epoch * GAMMA + s + 1) & 0x3FFF
+        tag = (epoch * GAMMA + s) % 0x3FFF + 1
         base = slots + (Int64(s * WORLD) * MAX_BS + Int64(tidx)) * 8
         # the eight entries' loads in flight together; re-poll only while one still carries an old tag
         e = []
@@ -268,7 +268,7 @@ class Step:
                 key_hi = e[1]
                 fb = (key_hi ^ Int32(-2147483648)) if key_hi < 0 else (key_hi ^ Int32(-1))
                 idx = Int32(-1) - e[0]                 # the local vocabulary index (the receiver adds r * 20480)
-                tag = (epoch * GAMMA + s + 1) & 0x3FFF
+                tag = (epoch * GAMMA + s) % 0x3FFF + 1
                 ptx.multimem_st_b64(slots_mc + (Int64(s * WORLD + rank) * MAX_BS + Int64(tidx)) * 8, fb,
                                     (tag << TAG_SHIFT) | idx)
                 # re-arm the packed max for the next step (this kernel's atomics are all done: counter chain)
@@ -527,7 +527,7 @@ class StepAll:
                     key_hi = e[1]
                     fb = (key_hi ^ Int32(-2147483648)) if key_hi < 0 else (key_hi ^ Int32(-1))
                     idx = Int32(-1) - e[0]
-                    tag = (epoch * GAMMA + s + 1) & 0x3FFF
+                    tag = (epoch * GAMMA + s) % 0x3FFF + 1
                     ptx.multimem_st_b64(slots_mc + (Int64(s * WORLD + rank) * MAX_BS + Int64(tidx)) * 8, fb,
                                         (tag << TAG_SHIFT) | idx)
                     ptx.st_b64(bslot + Int64(tidx) * 8, Int32(0), Int32(0))
