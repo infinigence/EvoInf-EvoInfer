@@ -5,7 +5,7 @@ before touching its outputs and release their dependents right away (they are sh
 
 - ``NormKV``   the qkv_a split-K sum (FP32, re-zeroed here) -> BF16 latent (SGLang's rounding point) ->
                RMSNorm(q_a) * w (BF16), RMSNorm(kv_a) * w and k_rope -> FP8 -> this rank's KV row
-               (loc % 8 == 0, loc != 0, at row loc // 8)
+               (loc >= 0, loc % 8 == 0, at row loc // 8)
 - ``QuantPE``  q_pe (BF16, the q_b output) -> FP8 into the attention's Q [rows, 96, 576] columns 512..575
 - ``Combine``  recv [8, rows, 12, 514] -> LSE-weighted combine of the 8 partials -> BF16 [rows, 12, 512]
 - ``Gate``     g_proj and W_UV split-K sums (FP32, re-zeroed) -> BF16 -> x = bf16(o_v * bf16(sigmoid(g)))
@@ -254,7 +254,7 @@ class NormKV(_Traced):
             for c in cutlass.range_constexpr(3):
                 _st(oq[None, c], mQa.iterator + t * self.Q + tid * 4 + c * 512, 4, 64)
 
-            if loc % 8 == 0 and loc != 0:
+            if loc >= 0 and loc % 8 == 0:
                 row = loc // 8
                 ok = cute.make_rmem_tensor(cute.make_layout((4, 1), stride=(1, 4)), F8)
                 for i in cutlass.range_constexpr(4):
@@ -328,7 +328,7 @@ class NormKV(_Traced):
             sk = sk + red[NW + w]
         rstd_q = cute.math.rsqrt(sq / Float32(self.Q) + eps)
         rstd_k = cute.math.rsqrt(sk / Float32(self.KV) + eps)
-        own = loc % 8 == 0 and loc != 0
+        own = loc >= 0 and loc % 8 == 0
         prow = mPool.iterator + (loc // 8) * 576
         for k in cutlass.range_constexpr(NV):
             v = tid + k * T
@@ -418,7 +418,7 @@ class NormKV(_Traced):
                 for k in cutlass.range_constexpr(3):
                     _st(oq[None, k], mQa.iterator + t * self.Q + tid * 4 + k * 512, 4, 64)
                 loc = mLoc[t]
-                if loc % 8 == 0 and loc != 0:
+                if loc >= 0 and loc % 8 == 0:
                     ok = cute.make_rmem_tensor(cute.make_layout((4, 1), stride=(1, 4)), F8)
                     for i in cutlass.range_constexpr(4):
                         ok[i] = (rk[i, j] * rstd_k * wk[i].to(Float32)).to(BFloat16).to(F8)

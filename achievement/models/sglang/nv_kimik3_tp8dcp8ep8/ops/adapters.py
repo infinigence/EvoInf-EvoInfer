@@ -192,7 +192,8 @@ class MLA:
             ws = self.workspace[device] = torch.zeros(be.workspace_buffer.numel() * be.workspace_buffer.element_size(),
                                                       dtype=torch.int8, device=device)
         # the graph's page table is a column slice of a wider buffer: the operator reads a compact [bs, W] one
-        b = dict(loc=loc.to(torch.int64) - rank, block_tables=md.block_kv_indices[:bs].contiguous(),
+        b = dict(loc=torch.where(loc > 0, loc.to(torch.int64) - rank, -1),
+                 block_tables=md.block_kv_indices[:bs].contiguous(),
                  seq_lens=md.seq_lens_k[:bs],
                  causal=md.global_seq_lens_k[:bs].to(torch.int32) - rank, max_seq_len=int(md.max_seq_len_k),
                  workspace=ws, backend=be, group=par.dcp_group)
